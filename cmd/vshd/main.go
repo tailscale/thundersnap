@@ -356,28 +356,17 @@ func handleConnection(conn io.ReadWriteCloser) {
 	// Container sessions get a leaf inside the container's delegated cgroup.
 	// Because vshd is outside the container cgroup namespace it addresses the
 	// complete path; inside the container the same cgroup appears as /.
+	// Session resource limits: create a per-session cgroup leaf and move the
+	// session's processes into it. The leaf is for limits (memory/pids/cpu),
+	// NOT for teardown: on disconnect the inner session server does classic
+	// Unix hangup (SIGHUP / close the pty), and nohup'd survivors are reaped
+	// by container-init or at frame close. The leaf is reclaimed lazily by a
+	// sweep on the next session creation (cgroup.Manager.sweepSessionLeaves).
 	var postStart func(pid int) error
-	var postDisconnect func()
-	var postExit func()
 	if cgroupMgr != nil && rootPrefix != "" && cgroup.CanCloneInto() {
 		leaf := filepath.Join(containerNs.CgroupName(rootPrefix), "sessions", fmt.Sprintf("%d", id))
 		postStart = func(pid int) error {
 			return cgroupMgr.ConfigureContainer(pid, leaf)
-		}
-		postDisconnect = func() {
-			if err := cgroupMgr.KillSession(leaf); err != nil {
-				log.Printf("[conn %d] failed to kill remaining session processes: %v", id, err)
-			}
-		}
-		postExit = func() {
-			// Repeat the kill synchronously before removal. The disconnect callback
-			// runs in the input-copy goroutine and may race the output side exiting.
-			if err := cgroupMgr.KillSession(leaf); err != nil {
-				log.Printf("[conn %d] failed to kill remaining session processes at exit: %v", id, err)
-			}
-			if err := cgroupMgr.RemoveSession(leaf); err != nil {
-				log.Printf("[conn %d] failed to remove session cgroup: %v", id, err)
-			}
 		}
 	}
 
@@ -391,10 +380,7 @@ func handleConnection(conn io.ReadWriteCloser) {
 		// TLV endpoint. vshd just splices the raw TLV bytes through in both
 		// directions; it does not interpret the protocol. This is what lets the
 		// pty be opened from inside the container so /dev/pts/N is visible there.
-		spliceContainerSession(id, conn, reader, cmd, postStart, postDisconnect)
-		if postExit != nil {
-			postExit()
-		}
+		spliceContainerSession(id, conn, reader, cmd, postStart)
 		return
 	}
 
@@ -414,9 +400,17 @@ func handleConnection(conn io.ReadWriteCloser) {
 // splices the raw vshdproto byte stream between the network connection and the
 // child's stdin/stdout. The inner ts is the protocol endpoint (it opens the pty
 // inside the container, frames stdout/stderr, and sends FrameExit), so vshd
-// performs no framing here. postStart, when non-nil, applies cgroup limits to
-// the child once started.
-func spliceContainerSession(id uint64, conn io.Writer, reader io.Reader, cmd *exec.Cmd, postStart func(pid int) error, postDisconnect func()) {
+// performs no framing here. postStart, when non-nil, applies per-session cgroup
+// limits to the child once started.
+//
+// Teardown is classic Unix: when the client disconnects, the input-copy
+// goroutine below closes the child's stdin, which the inner session-serve
+// reads as EOF and treats as a terminal hangup (SIGHUP / close the pty). vshd
+// does NOT kill anything here — the old design fired cgroup.kill on the session
+// leaf, which murdered stage1 (the nsenter process that reaps stage2) before it
+// could reap, orphaning stage2 into the host PID namespace and wedging the
+// frame. nohup'd survivors are reaped by container-init or at frame close.
+func spliceContainerSession(id uint64, conn io.Writer, reader io.Reader, cmd *exec.Cmd, postStart func(pid int) error) {
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		log.Printf("[conn %d] stdin pipe: %v", id, err)
@@ -455,22 +449,13 @@ func spliceContainerSession(id uint64, conn io.Writer, reader io.Reader, cmd *ex
 	}
 	log.Printf("[conn %d] container session started with PID %d", id, cmd.Process.Pid)
 
-	killSession := func() {
-		if postDisconnect != nil {
-			postDisconnect()
-			return
-		}
-		// Nested or namespace-relative cgroup setups cannot create a session leaf.
-		// The wrapper retains a shared process group across nsenter, so killing the
-		// group also closes the inner protocol endpoint and triggers its own reap.
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	}
-
 	// Client -> inner ts: copy the raw TLV byte stream to the child's stdin.
+	// On client disconnect the copy ends and we close stdin; the inner
+	// session-serve reads that as EOF and hangs up the session (SIGHUP / close
+	// pty). No kill from this side.
 	go func() {
 		io.Copy(stdin, reader)
 		stdin.Close()
-		killSession()
 	}()
 
 	// Inner ts -> client: copy the raw TLV byte stream (stdout, stderr frames,

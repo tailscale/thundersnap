@@ -151,6 +151,7 @@ func servePTY(conn io.Writer, reader io.Reader, cmd *exec.Cmd, ptyOwnerUID int, 
 
 	// Client -> child: decode TLV frames, route stdin to the pty and winsize to
 	// the pty size. Runs until the client closes (EOF) or sends a malformed frame.
+	disconnected := make(chan struct{})
 	go func() {
 		for {
 			typ, payload, err := vshdproto.ReadFrame(reader)
@@ -158,6 +159,19 @@ func servePTY(conn io.Writer, reader io.Reader, cmd *exec.Cmd, ptyOwnerUID int, 
 				if err != io.EOF {
 					logf.logf("read frame: %v", err)
 				}
+				// Client gone: hang up the terminal, exactly as a closed terminal
+				// does. Closing the master reclaims the slave (the devpts entry is
+				// freed, so the next session gets a fresh one) and the kernel
+				// SIGHUPs the foreground process group; we also SIGHUP the session
+				// leader's group directly to cover non-job-control children. A
+				// process that ignores SIGHUP (nohup) survives, as on a Unix shell
+				// — it is reparented to container-init and reaped later or at frame
+				// close. We deliberately do NOT SIGKILL: that escalation is the
+				// over-eager teardown that used to wedge frames (it murdered stage1
+				// before it could reap stage2).
+				_ = killProcessGroup(cmd, syscall.SIGHUP)
+				_ = ptmx.Close()
+				close(disconnected)
 				return
 			}
 			switch typ {
@@ -197,24 +211,13 @@ func servePTY(conn io.Writer, reader io.Reader, cmd *exec.Cmd, ptyOwnerUID int, 
 	}()
 
 	<-done
-	logf.logf("signaling pty session to exit")
-	// pty.Start set Setsid, so the child leads its own process group; signal
-	// the whole group so backgrounded children die with the shell, not orphaned.
-	// A descendant that traps/ignores SIGHUP can outlive the leader, so after a
-	// grace period escalate to SIGKILL the whole group (mirroring servePipe's
-	// killChildOnDisconnect) before reporting the exit code. Signalling an
-	// already-empty group is harmless (ESRCH).
-	_ = killProcessGroup(cmd, syscall.SIGHUP)
-	codeCh := make(chan int32, 1)
-	go func() { codeCh <- waitExitCode(cmd) }()
-	var code int32
-	select {
-	case code = <-codeCh:
-	case <-time.After(2 * time.Second):
-		logf.logf("pty session did not exit after SIGHUP; sending SIGKILL to process group %d", cmd.Process.Pid)
-		_ = killProcessGroup(cmd, syscall.SIGKILL)
-		code = <-codeCh
-	}
+	logf.logf("pty output stream ended; collecting exit code")
+	// The output stream ended: either the shell exited (clean) or the terminal
+	// was hung up above on disconnect. Wait for the child's exit code
+	// indefinitely while it runs normally; only once we have hung up on
+	// disconnect (disconnected closed) do we bound the wait — if it ignores
+	// SIGHUP (nohup) it is orphaned, never killed.
+	code := waitExitCodeOrOrphan(cmd, disconnected, 2*time.Second, logf)
 	vshdproto.WriteFrame(conn, vshdproto.FrameExit, vshdproto.EncodeExit(code))
 	logf.logf("pty session exited (code %d)", code)
 }
@@ -263,30 +266,50 @@ func servePipe(conn io.Writer, reader io.Reader, cmd *exec.Cmd, postStart func(p
 	// stray winsize) are ignored in pipe mode. Close stdin on EOF or when
 	// we receive an empty FrameStdin (the daemon's EOF marker).
 	//
-	// If the reader returns an error (the client disconnected / the conn
-	// closed) we also signal the child to exit: a non-stdin-reading command
-	// (e.g. `while true; do :; done`, as used by autorun) would otherwise
-	// keep running forever, orphaned after its peer is gone. This mirrors the
-	// SIGHUP servePTY sends when the pty output stream ends, and is the
-	// standard "remote command dies on SSH disconnect" behaviour. An empty
-	// FrameStdin is a normal stdin EOF (the daemon sends it as soon as its
-	// own stdin ends for an exec session) and must NOT kill the child.
+	// An empty FrameStdin is a normal stdin EOF (the daemon sends it as soon as
+	// its own stdin ends for an exec session) and must NOT signal the child. A
+	// read error (client disconnected) sends SIGHUP to the session leader's group
+	// (the terminal-hangup signal; pipe mode has no tty to close, so this is the
+	// analog of a real terminal hangup) and marks the session disconnected so the
+	// main wait can bound+orphan a SIGHUP-ignoring (nohup) child.
+	disconnected := make(chan struct{})
 	go func() {
-		defer stdin.Close()
+		stdinClosed := false
+		defer func() {
+			if !stdinClosed {
+				stdin.Close()
+			}
+		}()
 		for {
 			typ, payload, err := vshdproto.ReadFrame(reader)
 			if err != nil {
-				killChildOnDisconnect(cmd, logf)
+				// Client gone: send SIGHUP to the session leader's group (the
+				// terminal-hangup signal; pipe mode has no tty to close, so
+				// this is the analog of a real terminal hangup). A process
+				// that ignores SIGHUP (nohup) survives, as on a Unix shell.
+				_ = killProcessGroup(cmd, syscall.SIGHUP)
+				close(disconnected)
 				return
 			}
 			switch typ {
 			case vshdproto.FrameStdin:
-				// Empty FrameStdin is the EOF marker from the daemon.
+				// Empty FrameStdin is the EOF marker from the daemon: close the
+				// child's stdin (a normal stdin EOF, not a kill) but STAY ALIVE
+				// in this loop so a *later* client disconnect still triggers the
+				// SIGHUP above. (autorun/exec sessions send this marker at start
+				// and then keep running for the session's lifetime; without
+				// staying alive here, nothing would SIGHUP them on teardown.)
 				if len(payload) == 0 {
-					return
+					if !stdinClosed {
+						stdin.Close()
+						stdinClosed = true
+					}
+					continue
 				}
-				if _, werr := stdin.Write(payload); werr != nil {
-					return
+				if !stdinClosed {
+					if _, werr := stdin.Write(payload); werr != nil {
+						return
+					}
 				}
 			case vshdproto.FrameSignal:
 				signalProcessGroup(cmd, payload, logf)
@@ -294,11 +317,11 @@ func servePipe(conn io.Writer, reader io.Reader, cmd *exec.Cmd, postStart func(p
 		}
 	}()
 
-	code := waitExitCode(cmd)
-	// The session leader can exit on SIGHUP while an ordinary background job in
-	// its process group ignores it. Reap the remainder before reporting the
-	// session closed; deliberately detached jobs have their own process group.
-	_ = killProcessGroup(cmd, syscall.SIGKILL)
+	// Wait for the child's exit code indefinitely while it runs normally;
+	// only once the client has disconnected (and we have sent SIGHUP) do we
+	// bound the wait — a child that ignores SIGHUP (nohup) is orphaned, never
+	// killed. This is the terminal model: a nohup'd job survives the hangup.
+	code := waitExitCodeOrOrphan(cmd, disconnected, 2*time.Second, logf)
 	vshdproto.WriteFrame(conn, vshdproto.FrameExit, vshdproto.EncodeExit(code))
 	logf.logf("command exited (code %d)", code)
 }
@@ -335,36 +358,29 @@ func signalProcessGroup(cmd *exec.Cmd, payload []byte, logf Logf) {
 	}
 }
 
-// killChildOnDisconnect signals cmd's process group to exit because the client
-// disconnected. It sends SIGHUP to the whole group (the signal a terminal sends
-// on hangup, matching servePTY), then escalates to SIGKILL after a 2s grace in
-// case any child ignores or traps SIGHUP. Signalling an already-exited group is
-// harmless (the kernel returns ESRCH, which we ignore). It runs the escalation
-// in its own goroutine so the caller (the stdin reader loop) can return
-// immediately; the main servePipe goroutine unblocks on cmd.Wait() once the
-// child exits.
-//
-// Killing the whole group (not just the direct child) is what reaps
-// backgrounded grandchildren that remain in the session's process group. A
-// deliberately detached setsid/nohup process may survive, as on a Unix shell.
-func killChildOnDisconnect(cmd *exec.Cmd, logf Logf) {
-	if cmd.Process == nil {
-		return
+// waitExitCodeOrOrphan waits for cmd and returns its exit code (see waitExitCode).
+// It waits indefinitely while the child runs normally. Only once `disconnected`
+// is closed (the client has gone and we have sent the terminal-hangup
+// SIGHUP / closed the pty) does it bound the wait: if the child exits from
+// the hangup within grace, its real code is returned; if it ignores SIGHUP
+// (nohup) it is orphaned — left running (reaped by container-init / at frame
+// close) — and 1 (lost/disconnected) is returned. This matches a real
+// terminal: a nohup'd job survives the hangup; the session itself ends.
+func waitExitCodeOrOrphan(cmd *exec.Cmd, disconnected <-chan struct{}, grace time.Duration, logf Logf) int32 {
+	codeCh := make(chan int32, 1)
+	go func() { codeCh <- waitExitCode(cmd) }()
+	select {
+	case code := <-codeCh:
+		return code
+	case <-disconnected:
+		select {
+		case code := <-codeCh:
+			return code
+		case <-time.After(grace):
+			logf.logf("child did not exit after hangup; orphaning (process keeps running, reaped by container-init / at frame close)")
+			return 1 // lost/disconnected
+		}
 	}
-	go func() {
-		if err := killProcessGroup(cmd, syscall.SIGHUP); err != nil {
-			return // group already gone
-		}
-		logf.logf("client disconnected; sent SIGHUP to process group %d", cmd.Process.Pid)
-		timer := time.NewTimer(2 * time.Second)
-		defer timer.Stop()
-		<-timer.C
-		// The group can outlive its leader when a descendant ignores SIGHUP, so
-		// always escalate. Signalling an empty process group is harmless.
-		if err := killProcessGroup(cmd, syscall.SIGKILL); err == nil {
-			logf.logf("sent SIGKILL to process group %d after disconnect grace period", cmd.Process.Pid)
-		}
-	}()
 }
 
 // waitExitCode waits for cmd and returns its exit code (0 on success, 128+signal

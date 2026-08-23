@@ -8,6 +8,7 @@ package cgroup
 import (
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -121,6 +122,33 @@ func (m *Manager) KillContainer(name string) error {
 	return nil
 }
 
+// sweepSessionLeaves reclaims empty per-session cgroup leaves under the given
+// container's sessions/ directory. It is called on every new session creation
+// (ConfigureContainer) so that leaves whose nohup'd survivors have since
+// exited get reaped without a background timer. A leaf still held by a live
+// survivor returns EBUSY on rmdir and is left for the next sweep or frame
+// close (RemoveContainer walks the whole subtree and rmdir's it once
+// KillContainer has emptied it). Best-effort: errors are ignored.
+func (m *Manager) sweepSessionLeaves(containerName string) {
+	sessionsDir := filepath.Join(cgroupRoot, containerName, "sessions")
+	entries, err := os.ReadDir(sessionsDir)
+	if err != nil {
+		return // no sessions dir yet, or not our cgroup root; nothing to sweep
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		leafPath := filepath.Join(sessionsDir, e.Name())
+		// A single attempt: cgroup2 rmdir succeeds only when the cgroup is
+		// empty. A live survivor (nohup'd job) makes it non-empty -> EBUSY ->
+		// leave it for the next sweep or frame close. No kill.
+		if err := os.Remove(leafPath); err == nil {
+			log.Printf("swept empty session leaf %s", leafPath)
+		}
+	}
+}
+
 // RemoveSession removes a session leaf after its process has exited.
 func (m *Manager) RemoveSession(name string) error {
 	path := filepath.Join(cgroupRoot, name)
@@ -189,6 +217,14 @@ func (m *Manager) ConfigureContainer(pid int, cgroupName string) error {
 	if err := m.initParent(); err != nil {
 		return err
 	}
+	// Reclaim any per-session leaves left behind by earlier sessions whose
+	// nohup'd survivors outlived the session (classic-Unix teardown leaves
+	// those alive). By the time a new session starts, most such survivors
+	// have exited and their leaf is empty; a single rmdir attempt per stale
+	// leaf reclaims it. Leaves still held by live survivors are skipped (the
+	// next sweep or frame close handles them). No kill: the survivors are
+	// legitimate processes that will be torn down at frame close.
+	m.sweepSessionLeaves(cgroupName)
 	path := filepath.Join(cgroupRoot, cgroupName)
 	if err := os.MkdirAll(path, 0755); err != nil {
 		return fmt.Errorf("create session cgroup %s: %w", path, err)
