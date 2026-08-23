@@ -696,8 +696,19 @@ func forkFrame(rootFS string) (frameid.ID, error) {
 	// the new frame. (The new frame's subvols are independent COW snapshots,
 	// so the later rename doesn't affect them, but the snapshot must observe
 	// the tmp paths before they move.) The rest of frame setup (subvol
-	// creation for empties, symlink, /id, sidecar/stamp, finalizeFrameRootfs)
-	// is done unlocked so one fork doesn't stall every other frame's snaps.
+	// creation for empties, symlink, /id, finalizeFrameRootfs) is done
+	// unlocked so one fork doesn't stall every other frame's snaps.
+	//
+	// The sidecar + stamp, however, are written under the queue lock here —
+	// before the job is visible to the indexing worker. The worker pops jobs
+	// from the queue under q.mu, so it cannot start processing this fork's
+	// job (and thus cannot run the forked-frame history/stamp update in
+	// processJob) until after this sidecar write completes. That establishes
+	// a happens-before edge: the worker's fork-point update always observes
+	// the cloned pre-fork history and prepends the fork-point snap on top of
+	// it, rather than racing cloneFrameSetup's sidecar write and clobbering
+	// it back to the stale pre-fork metadata (which made ts undo in a fresh
+	// fork roll back past the fork point).
 	q.mu.Lock()
 	job, err := q.captureSnapJobLocked(rootFS, "", nil)
 	if err != nil {
@@ -707,6 +718,17 @@ func forkFrame(rootFS string) (frameid.ID, error) {
 	if err := cloneFrameSubvolsLocked(framePath, job); err != nil {
 		q.mu.Unlock()
 		return frameid.Nil, fmt.Errorf("clone frame subvols: %w", err)
+	}
+	// Lay down the cloned pre-fork sidecar + stamp now, under the lock, as the
+	// initial/fallback state. The worker overwrites these with the fork-point
+	// snap IDs once it finalizes; doing the initial write here means the
+	// worker's RMW always reads the cloned history to prepend onto.
+	meta.CreatedAt = time.Now()
+	if err := writeFrameSidecar(framePath, meta); err != nil {
+		log.Printf("Warning: failed to write frame sidecar for %s: %v", framePath, err)
+	}
+	if err := writeStampFile(framePath, meta.Rootfs); err != nil {
+		log.Printf("Warning: failed to write stamp file for %s: %v", framePath, err)
 	}
 	// Wire the new frame's first snap to chain against the captured job.
 	q.framePendingSnap[framePath] = job
@@ -822,15 +844,13 @@ func cloneFrameSetup(framePath string, job *snapJob, meta *frames.Frame) error {
 	}
 	configureIDDir(idPath)
 
-	// Sidecar + stamp. The stamp reflects the source frame's last finalized
-	// root snap; the new frame's first snap chains past it via the pending map.
-	meta.CreatedAt = time.Now()
-	if err := writeFrameSidecar(framePath, meta); err != nil {
-		log.Printf("Warning: failed to write frame sidecar for %s: %v", framePath, err)
-	}
-	if err := writeStampFile(framePath, meta.Rootfs); err != nil {
-		log.Printf("Warning: failed to write stamp file for %s: %v", framePath, err)
-	}
+	// The sidecar + stamp are written under the queue lock in forkFrame (before
+	// the job is visible to the indexing worker), so the worker's fork-point
+	// update can't race a blind sidecar write here. The stamp reflects the
+	// source frame's last finalized root snap; the worker overwrites both the
+	// stamp and the sidecar's snap IDs with the fork-point snap once it
+	// finalizes, and the new frame's first snap chains past it via the pending
+	// map meanwhile.
 
 	finalizeFrameRootfs(framePath)
 	log.Printf("Created forked frame %s (rootfs:%s home:%s work:%s)",
