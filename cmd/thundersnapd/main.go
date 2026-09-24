@@ -73,6 +73,9 @@ var (
 	flagMesh       *bool
 	flagNfsd       *bool
 	flagNfsPort    *int
+	// flagForwardMaxConns bounds the number of simultaneous localhost-forwarded
+	// tailnet TCP connections (ports >= 1024); 0 disables the limit.
+	flagForwardMaxConns *int
 
 	// globalPolicy holds the loaded policy file for grant matching
 	globalPolicy *PolicyFile
@@ -517,11 +520,13 @@ func main() {
 	flagMesh = getopt.BoolLong("mesh", 0, "Enable mesh discovery: ping other thundersnap nodes and serve /bupdate/")
 	flagNfsd = getopt.BoolLong("nfsd", 0, "Enable NFSv4 server to export the snaps directory")
 	flagNfsPort = getopt.IntLong("nfs-port", 0, 2049, "Port for NFSv4 server")
+	flagForwardMaxConns = getopt.IntLong("forward-max-conns", 0, 1024, "Maximum simultaneous localhost-forwarded TCP connections (tailnet ports >= 1024); 0 disables the limit")
 	autorun := getopt.BoolLong("autorun", 0, "Run configured autorun commands")
 	*autorun = true
 	testListen := getopt.StringLong("test-listen", 0, "", "Test mode: listen on this local TCP address (e.g. 127.0.0.1:2222) instead of tsnet")
 	testUser := getopt.StringLong("test-user", 0, "", "Test mode: use this identity for all SSH connections (e.g. test@example.com)")
 	testHTTPListen := getopt.StringLong("test-http-listen", 0, "", "Test mode: also serve the HTTP mux (metrics, bupdate, MCP) on this local TCP address (e.g. 127.0.0.1:7575)")
+	testForwardListen := getopt.StringLong("test-forward-listen", 0, "", "Test mode: listen on this local TCP address and forward each connection to the host loopback on the same port (models the tsnet fallback forwarder)")
 	showVersion := getopt.BoolLong("version", 0, "Print version and exit")
 	getopt.Parse()
 
@@ -657,7 +662,7 @@ func main() {
 		}
 		testModeUser = *testUser
 		log.Printf("TEST MODE: listening on %s as user %q", *testListen, testModeUser)
-		runTestMode(*testListen, *testHTTPListen, *stateDir)
+		runTestMode(*testListen, *testHTTPListen, *testForwardListen, *stateDir)
 		return
 	}
 
@@ -709,6 +714,14 @@ func main() {
 	defer ln.Close()
 
 	log.Printf("SSH server listening on port 22")
+
+	// Forward any tailnet TCP flow to a port >= 1024 that is not claimed by a
+	// listener above (22, 7575, 111, NFS all use srv.Listen) to the host's
+	// loopback interface on the same port. This mirrors tsnet's netstack
+	// forwardTCP path (dial-before-accept so a refused loopback port is
+	// reflected back as a TCP RST) but is exposed here through the supported
+	// tsnet fallback-handler API.
+	srv.RegisterFallbackTCPHandler(localhostForwardHandler())
 
 	// Ensure SSH host key exists
 	hostKeyPath := filepath.Join(*stateDir, "ssh_host_ed25519_key")
@@ -866,7 +879,7 @@ func main() {
 // runTestMode runs the daemon in test mode: listening on a local TCP port
 // instead of tsnet, using testModeUser for identity. This enables e2e tests
 // to connect via SSH without a real Tailscale network.
-func runTestMode(listenAddr, httpListenAddr, stateDir string) {
+func runTestMode(listenAddr, httpListenAddr, forwardListenAddr, stateDir string) {
 	// In test mode, use stateDir for the control socket instead of /run/thundersnap
 	// so each test daemon instance has its own socket path.
 	controlSocket = filepath.Join(stateDir, "control.sock")
@@ -885,6 +898,22 @@ func runTestMode(listenAddr, httpListenAddr, stateDir string) {
 	defer ln.Close()
 
 	log.Printf("SSH server listening on %s (test mode)", listenAddr)
+
+	// Optionally serve a forward-listener that forwards each accepted
+	// connection to the host loopback on the same port. Because test mode has
+	// no tailnet address, the "tailnet side" is modeled by binding this
+	// listener to one loopback address (e.g. 127.0.0.2) while the backend
+	// binds plain localhost (127.0.0.1), exercising the same dialLoopback and
+	// proxyTCP code paths used by the real tsnet fallback handler.
+	if forwardListenAddr != "" {
+		forwardLn, err := net.Listen("tcp", forwardListenAddr)
+		if err != nil {
+			log.Fatalf("Failed to listen on %s: %v", forwardListenAddr, err)
+		}
+		defer forwardLn.Close()
+		go serveTestForwardListener(forwardLn)
+		log.Printf("Forward listener listening on %s (test mode)", forwardListenAddr)
+	}
 
 	// Optionally serve the HTTP mux (metrics, bupdate, MCP) on a second local
 	// port. This is what gives the previously-untested HTTP handlers — and the
@@ -1110,6 +1139,156 @@ func newSSHServer(lc *tailscale.LocalClient) *ssh.Server {
 				}
 			},
 		},
+	}
+}
+
+// tcpConnCloser abstracts independently closing a TCP connection's read and
+// write halves, mirroring tsnet's internal tcpCloser used by its netstack
+// forwardTCP. Both *net.TCPConn (the loopback backend) and *gonet.TCPConn (the
+// tailnet client) satisfy it, so a proxy can propagate TCP half-closes.
+type tcpConnCloser interface {
+	CloseRead() error
+	CloseWrite() error
+}
+
+// forwardDialTimeout bounds how long the loopback probe may block. The probe
+// runs during tsnet SYN processing (before the tailnet TCP handshake is
+// completed), so it must never block on a slow or hung localhost backend.
+const forwardDialTimeout = 5 * time.Second
+
+// forwardActiveConns counts in-flight localhost-forwarded TCP connections.
+var forwardActiveConns atomic.Int64
+
+// forwardMaxConns returns the configured connection limit, treating an unset
+// or non-positive --forward-max-conns as "unlimited" (0).
+func forwardMaxConns() int64 {
+	if flagForwardMaxConns != nil && *flagForwardMaxConns > 0 {
+		return int64(*flagForwardMaxConns)
+	}
+	return 0
+}
+
+// localhostForwardHandler returns a tsnet fallback TCP handler that forwards
+// tailnet connections destined for ports >= 1024 to the host's loopback
+// interface on the same port. Ports below 1024 are left to existing behavior;
+// ports owned by a registered tsnet listener (22, 7575, 111, NFS) never reach
+// the fallback at all.
+//
+// The loopback dial is performed here, while tsnet is still processing the
+// SYN. Returning (nil, true) makes tsnet send a TCP RST, which the client
+// observes as "connection refused" — so a loopback port with no listener is
+// faithfully reflected back to the Tailscale caller. Returning a non-nil
+// handler completes the handshake and proxies the connection.
+func localhostForwardHandler() func(src, dst netip.AddrPort) (func(net.Conn), bool) {
+	return func(src, dst netip.AddrPort) (func(net.Conn), bool) {
+		if dst.Port() < 1024 {
+			return nil, false // not our concern; preserve existing behavior
+		}
+		if max := forwardMaxConns(); max > 0 && forwardActiveConns.Load() >= max {
+			log.Printf("localhost forward: rejecting %s -> %s: at connection limit %d", src, dst, max)
+			return nil, true // RST -> connection refused
+		}
+
+		backend, err := dialLoopback(dst.Port())
+		if err != nil {
+			log.Printf("localhost forward: %s -> %s: dial loopback: %v", src, dst, err)
+			return nil, true // RST -> connection refused
+		}
+
+		return func(client net.Conn) {
+			forwardActiveConns.Add(1)
+			defer forwardActiveConns.Add(-1)
+			proxyTCP(client, backend)
+		}, true
+	}
+}
+
+// dialLoopback dials the host's loopback interface on port, trying the IPv4
+// loopback first and the IPv6 loopback second so a backend bound only to
+// [::1]:port is still reachable.
+func dialLoopback(port uint16) (net.Conn, error) {
+	d := net.Dialer{Timeout: forwardDialTimeout}
+	var lastErr error
+	for _, host := range []string{"127.0.0.1", "::1"} {
+		addr := net.JoinHostPort(host, strconv.Itoa(int(port)))
+		c, err := d.Dial("tcp", addr)
+		if err == nil {
+			return c, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
+// proxyTCP splices two established TCP connections in both directions with
+// half-close propagation, mirroring tsnet's netstack forwardTCP. Each half
+// closes the other side's write stream when it reaches EOF, so protocols that
+// rely on FIN (HTTP and most line-oriented protocols) terminate correctly.
+// Like tsnet, the per-half copy/close errors are ignored: connection resets
+// during teardown are expected and not interesting to log.
+func proxyTCP(client, backend net.Conn) {
+	defer client.Close()
+	defer backend.Close()
+
+	clientCloser, clientIsCloser := client.(tcpConnCloser)
+	backendCloser, backendIsCloser := backend.(tcpConnCloser)
+
+	clientClosed := make(chan struct{})
+	backendClosed := make(chan struct{})
+
+	go func() {
+		defer close(clientClosed)
+		io.Copy(backend, client)
+		if backendIsCloser {
+			backendCloser.CloseWrite()
+		}
+		if clientIsCloser {
+			clientCloser.CloseRead()
+		}
+	}()
+	go func() {
+		defer close(backendClosed)
+		io.Copy(client, backend)
+		if clientIsCloser {
+			clientCloser.CloseWrite()
+		}
+		if backendIsCloser {
+			backendCloser.CloseRead()
+		}
+	}()
+
+	<-clientClosed
+	<-backendClosed
+}
+
+// serveTestForwardListener serves the --test-forward-listen listener, used by
+// e2e tests to exercise the forwarder without a real tailnet. Each accepted
+// connection is forwarded to the host loopback on the same port, reusing the
+// production dialLoopback/proxyTCP path and honoring --forward-max-conns.
+func serveTestForwardListener(ln net.Listener) {
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			log.Printf("test forward listener: accept: %v", err)
+			return
+		}
+		go func(c net.Conn) {
+			port := uint16(c.LocalAddr().(*net.TCPAddr).Port)
+			if max := forwardMaxConns(); max > 0 && forwardActiveConns.Load() >= max {
+				log.Printf("test forward listener: rejecting %s: at connection limit %d", c.RemoteAddr(), max)
+				c.Close()
+				return
+			}
+			backend, err := dialLoopback(port)
+			if err != nil {
+				log.Printf("test forward listener: %s -> loopback:%d: %v", c.RemoteAddr(), port, err)
+				c.Close()
+				return
+			}
+			forwardActiveConns.Add(1)
+			defer forwardActiveConns.Add(-1)
+			proxyTCP(c, backend)
+		}(conn)
 	}
 }
 
