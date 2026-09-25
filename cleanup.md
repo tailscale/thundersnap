@@ -109,11 +109,11 @@ A transport is not a session, and a session is not the lifetime of its VM.
    sharing a VMX, multiple sessions on one frame, deletion and reconnect.
 
 10. [~] **Broaden real-e2e assertions without reintroducing per-command overhead.**
-    Progress: added `/home`/`/work` owner checks, actual `ts undo -c` at the
-    fork point, corrupt snap-listing, and 1–3-component snap progress tests.
-    The full `make e2e` passes. Functional setuid execution, nested
-    cgroup/namespace coverage, real tailnet fallback integration, and remaining
-    VM negatives are still open.
+    Completed: `/home`/`/work` owner checks, actual `ts undo -c` at the fork
+    point, corrupt snap-listing, and 1–3-component snap progress tests. The full
+    `make e2e` passes. Functional setuid execution, nested cgroup/namespace
+    coverage, real tailnet fallback integration, and remaining VM negatives
+    are still open.
     The forward test (`e2e/forward_test.go`) exercises the production loopback
     proxy through a test listener, but not tsnet's real fallback dispatch or
     privileged-port refusal; keep unit coverage for those and add an isolated
@@ -132,12 +132,12 @@ A transport is not a session, and a session is not the lifetime of its VM.
     when adding test coverage. Keep `make e2e` comfortably below its two-minute
     timeout rather than relying on a borderline pass.
 
-12. **Finish smaller protocol and packaging follow-ups** from `TODO.md`,
-    `TODO-mcp.md`, `TODO.vsock.md`, and `TODO.e2e-on-nix.md`: honor SFTP
-    atime/mtime, handle 1–3 snap progress components, finish MCP policy and
-    coverage, consolidate internal control on the intended Unix-socket path,
-    and document/install all VM and Nix e2e prerequisites. Prioritize these
-    after lifecycle races and unbounded-resource paths.
+12. [~] **Finish smaller protocol and packaging follow-ups** from `TODO.md`,
+    `TODO-mcp.md`, `TODO.vsock.md`, and `TODO.e2e-on-nix.md`. SFTP atime/mtime
+    and 1–3-component snap progress parsing are complete. MCP policy and
+    coverage, consolidation of internal control on the intended Unix-socket
+    path, and remaining VM/Nix e2e prerequisites are still open. Prioritize
+    these after lifecycle races and unbounded-resource paths.
 
 For implementation, keep fixes separate by subsystem and run `make test`,
 `make e2e`, then `make not_e2e` after each change. Do not turn missing e2e
