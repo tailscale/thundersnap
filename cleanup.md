@@ -65,7 +65,7 @@ A transport is not a session, and a session is not the lifetime of its VM.
    Progress: atomic forwarding reservations; 30s control-handshake/HTTP-read
    deadlines; 1 MiB request limits; bounded 8 MiB vsock response buffering.
 
-6. **Recover orphaned snapshots and stale sessions after abnormal exits.** As
+6. [~] **Recover orphaned snapshots and stale sessions after abnormal exits.** As
    already tracked in `TODO.md`, `.tmp` btrfs snapshots and sidecars survive a
    daemon crash; clean them on startup without touching active jobs. Also
    investigate the reported `ts go -c` frontend-kill wedge and provide a
@@ -73,24 +73,32 @@ A transport is not a session, and a session is not the lifetime of its VM.
    teardown code: a client stdin EOF and a disconnected transport have
    different meanings; do not kill a live session merely because stdin closed.
    Add crash/restart and disconnect tests for both host and VMX paths.
+   Progress: startup cleans orphan `.tmp` captures; EOF behavior is implemented.
+   `make test`, current `make e2e`, and `make not_e2e` pass. Frontend-disconnect
+   recovery and a non-destructive stop/reap command remain.
 
-7. **Complete non-interactive `ts go` stdin and image hygiene** (existing
+7. [~] **Complete non-interactive `ts go` stdin and image hygiene** (existing
    `TODO.md` items). An explicit empty stdin frame for `-c` prevents stdin
    readers from hanging; expired docker-image accounts can make `su` prompt
    indefinitely. Fix both, verify actual command exit and frame reusability,
    and separately assess pipe-mode `Setsid` isolation. Preserve interactive
-   stdin and PTY behavior.
+   stdin and PTY behavior. Progress: stdin EOF and account-aging fixes are
+   implemented; the e2e EOF assertion is present. Full `make e2e` passes;
+   direct expired-account end-to-end coverage remains useful.
 
-8. **Define temporary-file ownership and retention.** `TODO.md` documents
+8. [~] **Define temporary-file ownership and retention.** `TODO.md` documents
    unbounded `/tmp` files and unwanted snapshot indexing. Decide whether temp
    data belongs to a command, frame namespace, or persisted snapshot; do not
    clear `/tmp` when an individual session ends while another session in that
    frame may still be using it. Bound log retention and exclude temporary
    content from content-addressable publication before opting into tmpfs.
+   Progress: `/tmp` remains frame-owned and is not cleared per session; TSM
+   indexing excludes it and MCP logs older than 30 days are pruned at new-job
+   allocation. tmpfs and broader temporary-file ownership policy remain open.
 
 ## P2 — test quality and maintenance
 
-9. **Replace implicit e2e keeper heuristics with explicit frame lifecycle**
+9. [~] **Replace implicit e2e keeper heuristics with explicit frame lifecycle**
    (`e2e/ssh_test.go`). `strings.Contains(cmd, "delete")` both closes unrelated
    keepers and misses destructive operations named differently; immediately
    calling `ensureKeeper` can recreate a keeper before the destructive command.
@@ -100,7 +108,12 @@ A transport is not a session, and a session is not the lifetime of its VM.
    per command, and leave interactive sessions caller-owned. Test two frames
    sharing a VMX, multiple sessions on one frame, deletion and reconnect.
 
-10. **Broaden real-e2e assertions without reintroducing per-command overhead.**
+10. [~] **Broaden real-e2e assertions without reintroducing per-command overhead.**
+    Progress: added `/home`/`/work` owner checks, actual `ts undo -c` at the
+    fork point, corrupt snap-listing, and 1–3-component snap progress tests.
+    The full `make e2e` passes. Functional setuid execution, nested
+    cgroup/namespace coverage, real tailnet fallback integration, and remaining
+    VM negatives are still open.
     The forward test (`e2e/forward_test.go`) exercises the production loopback
     proxy through a test listener, but not tsnet's real fallback dispatch or
     privileged-port refusal; keep unit coverage for those and add an isolated
