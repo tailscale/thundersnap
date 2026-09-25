@@ -581,19 +581,37 @@ func copyBinaryToRootFS(rootFS, binaryName, destPath string) error {
 		}
 	}
 
-	// Remove existing destination if present (reflink won't overwrite)
-	os.Remove(dst)
+	// Copy to a unique temp path and atomically rename into place. Rootfs
+	// preparation runs for every session against a frame, and two sessions can
+	// race to boot the same shared rootfs (e.g. a warm keeper `read x` session
+	// and a command session both hitting a fresh VM). The old remove-then-cp
+	// sequence lost that race: both saw the destination "missing/stale", and
+	// cp --reflink=always has no -f, so the second copy failed with
+	// "File exists" and the session errored out. A temp file (unique per call)
+	// plus os.Rename is atomic and lets concurrent callers converge on the same
+	// final destination.
+	tmpFile, err := os.CreateTemp(filepath.Dir(dst), filepath.Base(dst)+".tmp-*")
+	if err != nil {
+		return fmt.Errorf("create temp for %s binary: %w", binaryName, err)
+	}
+	tmpDst := tmpFile.Name()
+	tmpFile.Close()
+	os.Remove(tmpDst) // cp below (re)creates it
+	defer os.Remove(tmpDst)
 
-	// Use cp --reflink=always for btrfs COW copy
-	// This should now always work since source and destination are on the same btrfs
-	cmd := exec.Command("cp", "--reflink=always", src, dst)
+	// Use cp --reflink=always for btrfs COW copy.
+	// This should now always work since source and destination are on the same btrfs.
+	cmd := exec.Command("cp", "--reflink=always", src, tmpDst)
 	if output, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("cp --reflink=always failed: %w\noutput: %s", err, string(output))
 	}
 
-	// Make it executable
-	if err := os.Chmod(dst, 0755); err != nil {
+	// Make it executable before it becomes visible at dst.
+	if err := os.Chmod(tmpDst, 0755); err != nil {
 		return fmt.Errorf("chmod %s binary: %w", binaryName, err)
+	}
+	if err := os.Rename(tmpDst, dst); err != nil {
+		return fmt.Errorf("rename %s binary into place: %w", binaryName, err)
 	}
 
 	return nil
