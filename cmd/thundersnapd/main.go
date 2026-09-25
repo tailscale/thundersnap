@@ -305,6 +305,18 @@ func (m *vmxSessionManager) getOrCreateVMX(tailscaleUser, isolationName, userFsD
 	// - VMX rootfs binaries are at /<initPrefix>/bin/ts, /<initPrefix>/sbin/vshd
 	// - Frame rootfs directories are at /<frame>/
 	log.Printf("VMX session %s: starting new VM (userFsDir=%s, initPrefix=%s)", key, userFsDir, initPrefix)
+
+	// Prepare the outer VM's minimal rootfs exactly once, here at VM-open
+	// time, rather than per SSH session. This runs under m.mu before StartVM,
+	// so concurrent first sessions for the same VM no longer race in
+	// prepareVMXRootFS (both previously saw the directory missing and then
+	// cp --reflink=always could not overwrite the other's copy). When the VM
+	// is reused by later sessions this block is not reached at all.
+	vmxRootFS := filepath.Join(userFsDir, initPrefix)
+	if err := prepareVMXRootFS(vmxRootFS); err != nil {
+		return nil, fmt.Errorf("prepare VMX rootfs: %w", err)
+	}
+
 	vmRuntimeDir := filepath.Join(runtimeDir, fmt.Sprintf("vm-%d", vmSerial.Add(1)))
 	session, err := thundersnap.StartVM(thundersnap.VMConfig{
 		RootFS:         userFsDir,
@@ -325,7 +337,7 @@ func (m *vmxSessionManager) getOrCreateVMX(tailscaleUser, isolationName, userFsD
 		refCount:      1,
 		done:          make(chan struct{}),
 		panicked:      session.Panicked(),
-		vmRootFS:      filepath.Join(userFsDir, initPrefix),
+		vmRootFS:      vmxRootFS,
 		tailscaleUser: tailscaleUser,
 		isolationName: isolationName,
 	}
