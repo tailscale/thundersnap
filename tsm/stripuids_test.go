@@ -449,6 +449,29 @@ func TestEnsureSudoers(t *testing.T) {
 		}
 	})
 
+	t.Run("clears password expiry while preserving password hash", func(t *testing.T) {
+		rootfs := t.TempDir()
+		etc := filepath.Join(rootfs, "etc")
+		if err := os.MkdirAll(filepath.Join(etc, "sudoers.d"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		before := "root:*:19000:0:99999:7:::\nuser:$6$hash:1:0:30:7:2:19001:\n"
+		shadowPath := filepath.Join(etc, "shadow")
+		if err := os.WriteFile(shadowPath, []byte(before), 0640); err != nil {
+			t.Fatal(err)
+		}
+		if err := EnsureSudoers(rootfs); err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile(shadowPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(got), "user:$6$hash:0:0:99999:7:::\n") {
+			t.Fatalf("shadow user entry not sanitized/preserved: %q", got)
+		}
+	})
+
 	t.Run("no-op when sudoers.d missing", func(t *testing.T) {
 		tmpDir := t.TempDir()
 		rootfs := filepath.Join(tmpDir, "rootfs")
