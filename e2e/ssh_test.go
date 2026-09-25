@@ -32,6 +32,20 @@ type daemonInstance struct {
 	addr    string // listen address (e.g., "127.0.0.1:22222")
 	mu      sync.Mutex
 	stopped bool
+
+	keepersMu sync.Mutex
+	keepers   map[string]*keeper // keyed by SSH user string
+}
+
+// keeper holds an idle SSH session whose only job is to keep a frame's live
+// container (and, for vm/ users, the outer VM) warm between one-shot commands.
+// The daemon tears a frame's container-init down the moment its last session
+// ends; a keeper is an extra `read x` session whose stdin we never feed or
+// close, so the container survives until the test tears the daemon down.
+type keeper struct {
+	client  *ssh.Client
+	session *ssh.Session
+	stdin   io.WriteCloser // never written; closing sends EOF and lets `read x` exit
 }
 
 // testUser is the identity used for all test SSH connections.
@@ -171,6 +185,7 @@ func (d *daemonInstance) waitReady(timeout time.Duration) error {
 }
 
 func (d *daemonInstance) killAbruptly() {
+	d.closeKeepers()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.stopped {
@@ -220,10 +235,100 @@ func sshConfig(user string) *ssh.ClientConfig {
 	}
 }
 
+// keepaliveUser reports whether user targets a stable named frame worth keeping
+// warm. Connections with no frame component (e.g. "root@") resolve against the
+// namespace's possibly-changing default frame, so they are excluded; everything
+// else ties a keeper to the frame named after the last '@' (or the bare name).
+func keepaliveUser(user string) bool {
+	if at := strings.LastIndexByte(user, '@'); at >= 0 {
+		return at+1 < len(user)
+	}
+	return user != ""
+}
+
+// ensureKeeper lazily opens (and caches) one keeper session per SSH user. It is
+// deliberately best-effort: on any failure the caller still dials its own
+// connection, so a keeper is purely a warm-container optimization, never a
+// correctness requirement.
+func (d *daemonInstance) ensureKeeper(user string) {
+	if !keepaliveUser(user) {
+		return
+	}
+
+	d.keepersMu.Lock()
+	defer d.keepersMu.Unlock()
+	if d.keepers == nil {
+		d.keepers = make(map[string]*keeper)
+	}
+	if _, ok := d.keepers[user]; ok {
+		return
+	}
+
+	client, err := ssh.Dial("tcp", d.addr, sshConfig(user))
+	if err != nil {
+		return
+	}
+	session, err := client.NewSession()
+	if err != nil {
+		client.Close()
+		return
+	}
+	stdin, err := session.StdinPipe()
+	if err != nil {
+		session.Close()
+		client.Close()
+		return
+	}
+	// `read x` blocks reading one line from stdin forever (we never write and
+	// never close), so the session — and the frame's container — stays alive.
+	if err := session.Start("read x"); err != nil {
+		stdin.Close()
+		session.Close()
+		client.Close()
+		return
+	}
+	d.keepers[user] = &keeper{client: client, session: session, stdin: stdin}
+}
+
+// closeKeepers closes every cached keeper session and its client. Closing stdin
+// sends EOF so the remote `read x` exits cleanly before the channel closes.
+func (d *daemonInstance) closeKeepers() {
+	d.keepersMu.Lock()
+	keepers := d.keepers
+	d.keepers = nil
+	d.keepersMu.Unlock()
+
+	for _, k := range keepers {
+		if k.stdin != nil {
+			k.stdin.Close()
+		}
+		if k.session != nil {
+			k.session.Close()
+		}
+		if k.client != nil {
+			k.client.Close()
+		}
+	}
+}
+
+// closeKeepersIfDestructive drops keepers before a command that may delete a
+// frame. A warm container pins its frame's btrfs subvolume (container-init is
+// chrooted into it), so the daemon's frame delete would otherwise fail with
+// EBUSY. Deletes are rare, so paying a one-command namespace re-create here is
+// negligible compared with the warmth keepers provide everywhere else.
+func (d *daemonInstance) closeKeepersIfDestructive(cmd string) {
+	if strings.Contains(cmd, "delete") {
+		d.closeKeepers()
+	}
+}
+
 // sshExec connects to the daemon via SSH and executes a command, returning
 // the combined stdout/stderr output and exit status.
 func sshExec(t *testing.T, d *daemonInstance, user string, cmd string) (string, int, error) {
 	t.Helper()
+
+	d.closeKeepersIfDestructive(cmd)
+	d.ensureKeeper(user)
 
 	config := sshConfig(user)
 	client, err := ssh.Dial("tcp", d.addr, config)
@@ -256,6 +361,9 @@ func sshExec(t *testing.T, d *daemonInstance, user string, cmd string) (string, 
 // observe whether the daemon keeps the two streams distinct end to end.
 func sshExecSplit(t *testing.T, d *daemonInstance, user string, cmd string) (stdout, stderr string, exitCode int, err error) {
 	t.Helper()
+
+	d.closeKeepersIfDestructive(cmd)
+	d.ensureKeeper(user)
 
 	config := sshConfig(user)
 	client, err := ssh.Dial("tcp", d.addr, config)
@@ -333,6 +441,10 @@ func sshInteractive(t *testing.T, d *daemonInstance, user string) (*ssh.Client, 
 // in kernel write order. See TestContainerPtyWriteOrder for why that matters.
 func sshPtyRun(t *testing.T, d *daemonInstance, user, cmd string) (string, int, error) {
 	t.Helper()
+
+	d.closeKeepersIfDestructive(cmd)
+	d.ensureKeeper(user)
+
 	config := sshConfig(user)
 	client, err := ssh.Dial("tcp", d.addr, config)
 	if err != nil {
