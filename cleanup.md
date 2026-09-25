@@ -102,7 +102,7 @@ A transport is not a session, and a session is not the lifetime of its VM.
     nested cgroup/namespace, and remaining deep VM negatives from `TODO.md`.
     Drive frame writes through SSH/SFTP rather than host-side fixture edits.
 
-11. **Make e2e cleanup resilient and keep its performance gain**
+11. [DONE] **Make e2e cleanup resilient and keep its performance gain**
     (`e2e/e2e_test.go`). Inode 256 selection avoids subprocesses for ordinary
     directories, but cleanup currently stops at the first error, potentially
     leaving later subvolumes that `testing.T` cannot remove. Collect errors

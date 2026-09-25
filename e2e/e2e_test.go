@@ -20,6 +20,7 @@
 package e2e
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -188,15 +189,18 @@ func cleanupAllSubvolumes(root string) error {
 	sort.Slice(subvols, func(i, j int) bool {
 		return len(subvols[i]) > len(subvols[j])
 	})
+	var cleanupErrs []error
 	for _, path := range subvols {
 		if out, err := exec.Command("btrfs", "property", "set", "-ts", path, "ro", "false").CombinedOutput(); err != nil {
-			return fmt.Errorf("make %s writable: %w: %s", path, err, out)
+			cleanupErrs = append(cleanupErrs, fmt.Errorf("make %s writable: %w: %s", path, err, out))
+			// Still attempt the deletion: it may already be writable, and even
+			// if it fails, continue to clean unrelated later subvolumes.
 		}
 		if out, err := exec.Command("btrfs", "subvolume", "delete", path).CombinedOutput(); err != nil {
-			return fmt.Errorf("delete %s: %w: %s", path, err, out)
+			cleanupErrs = append(cleanupErrs, fmt.Errorf("delete %s: %w: %s", path, err, out))
 		}
 	}
-	return nil
+	return errors.Join(cleanupErrs...)
 }
 
 func copyFile(src, dst string) error {
