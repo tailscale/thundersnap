@@ -35,7 +35,7 @@ A transport is not a session, and a session is not the lifetime of its VM.
    the per-connection goroutines. Add a race-enabled test with concurrent
    requests and reused VMX sessions.
 
-4. **Audit frame deletion and control-plane session ownership**
+4. [DONE] **Audit frame deletion and control-plane session ownership**
    (`cmd/thundersnapd/main.go`, `session.go`, `containerns/containerns.go`). A
    refcounted control server can serve multiple sessions in the same frame;
    deleting or undoing a frame must account for all of them, and tearing down
@@ -47,12 +47,14 @@ A transport is not a session, and a session is not the lifetime of its VM.
    Prefer typed frame/session handles to implicit path-keyed ownership.
    Progress: `/enter` now validates canonical frame UUIDs under the caller's
    namespace, rejects absent targets, and acquires the target control-server
-   ref before preparation. Frame deletion/session synchronization and broader
-   authorization/concurrent enter-delete coverage remain open.
+   ref before preparation. Delete now reserves frame ownership against new
+   sessions, rejects active sessions, and closes its control server before
+   removing data. Race/behavior tests pass; authorization and enter/delete
+   end-to-end coverage remain useful follow-ups.
 
 ## P1 — resource bounds / operational recovery
 
-5. **Bound control and forward connections as well as their sessions.** The
+5. [DONE] **Bound control and forward connections as well as their sessions.** The
    tailnet forwarding cap counts active accepted connections but uses a
    load-then-increment check (`cmd/thundersnapd/main.go`), so concurrent
    arrivals can exceed the configured maximum. Reserve a slot atomically (or
@@ -60,9 +62,8 @@ A transport is not a session, and a session is not the lifetime of its VM.
    arrivals, failed backend dials and half-closes. Apply connection deadlines
    and request-size limits to control-socket/vsock request parsing; the vsock
    response writer buffers its whole response in memory (`thundersnap/vm.go`).
-   Progress: forward slot reservation is atomic and released on dial/proxy exits;
-   concurrent and failed-dial tests pass. Control/vsock deadlines and size limits
-   plus bounded vsock response streaming remain.
+   Progress: atomic forwarding reservations; 30s control-handshake/HTTP-read
+   deadlines; 1 MiB request limits; bounded 8 MiB vsock response buffering.
 
 6. **Recover orphaned snapshots and stale sessions after abnormal exits.** As
    already tracked in `TODO.md`, `.tmp` btrfs snapshots and sidecars survive a

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 )
 
 // TestControlServerManagerRefCounting tests that controlServerManager correctly
@@ -46,6 +47,40 @@ func TestResolveEnterFramePathValidatesNamespaceAndExistence(t *testing.T) {
 	if got, err := resolveEnterFramePath("", frameID); err == nil {
 		t.Errorf("resolve without caller namespace unexpectedly succeeded with %q", got)
 	}
+}
+
+func TestControlServerManagerDeleteReservationBlocksAcquisition(t *testing.T) {
+	rootFS := filepath.Join(t.TempDir(), "frame")
+	if err := os.MkdirAll(filepath.Join(rootFS, "id"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	manager := &controlServerManager{servers: make(map[string]*managedControlServer)}
+	reserved, sessions := manager.beginDeleteFrame(rootFS)
+	if !reserved || sessions != 0 {
+		t.Fatalf("beginDeleteFrame = (%v, %d), want (true, 0)", reserved, sessions)
+	}
+
+	acquired := make(chan error, 1)
+	go func() {
+		_, err := manager.getOrCreateControlServer(rootFS)
+		acquired <- err
+	}()
+	select {
+	case err := <-acquired:
+		t.Fatalf("acquisition passed deletion reservation early: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	manager.endDeleteFrame(rootFS)
+	select {
+	case err := <-acquired:
+		if err != nil {
+			t.Fatalf("acquisition after aborted deletion: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("acquisition remained blocked after deletion reservation released")
+	}
+	manager.releaseControlServer(rootFS)
 }
 
 func TestControlServerManagerRefCounting(t *testing.T) {

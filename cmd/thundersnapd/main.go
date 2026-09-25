@@ -126,6 +126,7 @@ type managedControlServer struct {
 	server   *controlServer
 	refCount int
 	stopping bool
+	deleting bool
 	stopped  chan struct{}
 }
 
@@ -136,37 +137,61 @@ var controlServers = &controlServerManager{
 // getOrCreateControlServer returns an existing control server or creates a new one.
 // The caller must call releaseControlServer when done.
 func (m *controlServerManager) getOrCreateControlServer(rootFS string) (*controlServer, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if ms, ok := m.servers[rootFS]; ok {
-		if ms.stopping {
-			stopped := ms.stopped
+	for {
+		m.mu.Lock()
+		if ms, ok := m.servers[rootFS]; ok {
+			if ms.stopping || ms.deleting {
+				stopped := ms.stopped
+				m.mu.Unlock()
+				<-stopped
+				continue
+			}
+			ms.refCount++
+			refCount := ms.refCount
+			server := ms.server
 			m.mu.Unlock()
-			<-stopped
-			return m.getOrCreateControlServer(rootFS)
+			log.Printf("Reusing control server for %s (refCount=%d)", rootFS, refCount)
+			return server, nil
 		}
-		ms.refCount++
-		log.Printf("Reusing control server for %s (refCount=%d)", rootFS, ms.refCount)
-		return ms.server, nil
-	}
 
-	// Create new control server with socket inside the /id subvolume.
-	// The /id subvolume is excluded from btrfs snapshots (see rootfs.go), so
-	// the socket doesn't affect snapshot idempotence. Use short relative name
-	// to avoid Unix socket path length limits.
-	sockPath := filepath.Join(rootFS, "id", "thunder.sock")
-	cs, err := startControlServer(sockPath, rootFS)
-	if err != nil {
-		return nil, err
-	}
+		// Reserve the key before dropping the lock so deletion and another
+		// creator cannot pass each other while the socket is being bound.
+		ms := &managedControlServer{stopping: true, stopped: make(chan struct{})}
+		m.servers[rootFS] = ms
+		m.mu.Unlock()
 
-	m.servers[rootFS] = &managedControlServer{
-		server:   cs,
-		refCount: 1,
+		if info, err := os.Stat(rootFS); err != nil {
+			m.clearPendingControlServer(rootFS, ms)
+			return nil, fmt.Errorf("stat frame root %s: %w", rootFS, err)
+		} else if !info.IsDir() {
+			m.clearPendingControlServer(rootFS, ms)
+			return nil, fmt.Errorf("frame root %s is not a directory", rootFS)
+		}
+		sockPath := filepath.Join(rootFS, "id", "thunder.sock")
+		cs, err := startControlServer(sockPath, rootFS)
+		if err != nil {
+			m.clearPendingControlServer(rootFS, ms)
+			return nil, err
+		}
+
+		m.mu.Lock()
+		ms.server = cs
+		ms.refCount = 1
+		ms.stopping = false
+		close(ms.stopped)
+		m.mu.Unlock()
+		log.Printf("Created new control server for %s", rootFS)
+		return cs, nil
 	}
-	log.Printf("Created new control server for %s", rootFS)
-	return cs, nil
+}
+
+func (m *controlServerManager) clearPendingControlServer(rootFS string, ms *managedControlServer) {
+	m.mu.Lock()
+	if m.servers[rootFS] == ms {
+		delete(m.servers, rootFS)
+	}
+	close(ms.stopped)
+	m.mu.Unlock()
 }
 
 // releaseControlServer decrements the reference count and closes the server if zero.
@@ -229,6 +254,63 @@ func (m *controlServerManager) getSessionCount(rootFS string) int {
 		return ms.refCount
 	}
 	return 0
+}
+
+// beginDeleteFrame atomically prevents new control/enter sessions from taking
+// a reference while deletion checks current ownership. Callers must invoke
+// endDeleteFrame if deletion is aborted; a successful deletion closes the
+// entry through releaseDeleteFrame.
+func (m *controlServerManager) beginDeleteFrame(rootFS string) (bool, int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ms, ok := m.servers[rootFS]
+	if !ok {
+		ms = &managedControlServer{}
+		m.servers[rootFS] = ms
+	}
+	if ms.stopping || ms.deleting || ms.refCount != 0 {
+		return false, ms.refCount
+	}
+	ms.deleting = true
+	ms.stopped = make(chan struct{})
+	return true, ms.refCount
+}
+
+func (m *controlServerManager) endDeleteFrame(rootFS string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if ms, ok := m.servers[rootFS]; ok && ms.deleting {
+		ms.deleting = false
+		if ms.server == nil {
+			delete(m.servers, rootFS)
+		}
+		close(ms.stopped)
+	}
+}
+
+func (m *controlServerManager) releaseDeleteFrame(rootFS string) {
+	m.mu.Lock()
+	ms, ok := m.servers[rootFS]
+	if !ok || !ms.deleting {
+		m.mu.Unlock()
+		return
+	}
+	ms.stopping = true
+	stopped := ms.stopped
+	m.mu.Unlock()
+
+	if ms.server != nil {
+		if err := ms.server.Close(); err != nil {
+			log.Printf("warning: failed to close control server for deleted frame %s: %v", rootFS, err)
+		}
+	}
+
+	m.mu.Lock()
+	if m.servers[rootFS] == ms {
+		delete(m.servers, rootFS)
+	}
+	close(stopped)
+	m.mu.Unlock()
 }
 
 // countAllSessions returns the total number of active container sessions
@@ -2118,6 +2200,9 @@ func (c *controlServer) serve() {
 // handleConn handles a single connection with vsock handshake then HTTP control or /enter session.
 func (c *controlServer) handleConn(conn net.Conn) {
 	defer conn.Close()
+	// Bound an incomplete handshake without imposing an absolute timeout on
+	// the long-lived /enter stream that follows it.
+	_ = conn.SetReadDeadline(time.Now().Add(30 * time.Second))
 
 	// The in-container `ts` client uses the same code path to reach two kinds of
 	// control sockets: a real cloud-hypervisor vsock (for VM/VMX frames) and this
@@ -2133,6 +2218,7 @@ func (c *controlServer) handleConn(conn net.Conn) {
 		log.Printf("control socket: handshake failed: %v", err)
 		return
 	}
+	_ = conn.SetReadDeadline(time.Time{})
 
 	switch port {
 	case thunderproto.Port: // 5223 - HTTP control
@@ -2154,6 +2240,7 @@ func (c *controlServer) handleConn(conn net.Conn) {
 // serveHTTP handles the HTTP control protocol after the CONNECT handshake.
 func (c *controlServer) serveHTTP(conn net.Conn, reader *bufio.Reader) {
 	for {
+		_ = conn.SetReadDeadline(time.Now().Add(30 * time.Second))
 		req, err := http.ReadRequest(reader)
 		if err != nil {
 			if err != io.EOF {
@@ -2161,6 +2248,11 @@ func (c *controlServer) serveHTTP(conn net.Conn, reader *bufio.Reader) {
 			}
 			return
 		}
+
+		// Bound HTTP request bodies; endpoints accept small JSON/control
+		// payloads, not arbitrary unbounded streams.
+		req.Body = http.MaxBytesReader(nil, req.Body, 1<<20)
+		_ = conn.SetReadDeadline(time.Time{})
 
 		// Create response writer
 		rw := newControlResponseWriter(conn)
@@ -2263,7 +2355,11 @@ func (c *controlServer) handleEnter(clientConn net.Conn, clientReader *bufio.Rea
 		log.Printf("control socket: enter failed to read argc: %v", err)
 		return
 	}
-	argc, _ := strconv.Atoi(argcStr)
+	argc, err := strconv.Atoi(argcStr)
+	if err != nil || argc < 0 || argc > maxEnterArgs {
+		log.Printf("control socket: enter rejected invalid argc %q", argcStr)
+		return
+	}
 
 	var cmdArgs []string
 	for i := 0; i < argc; i++ {
@@ -2354,6 +2450,11 @@ func (c *controlServer) handleEnter(clientConn net.Conn, clientReader *bufio.Rea
 }
 
 // readNullTerminatedField reads a null-terminated string from the reader.
+const (
+	maxEnterFieldBytes = 64 << 10
+	maxEnterArgs       = 4096
+)
+
 func readNullTerminatedField(r *bufio.Reader) (string, error) {
 	var buf []byte
 	for {
@@ -2363,6 +2464,9 @@ func readNullTerminatedField(r *bufio.Reader) (string, error) {
 		}
 		if b == 0 {
 			return string(buf), nil
+		}
+		if len(buf) >= maxEnterFieldBytes {
+			return "", fmt.Errorf("null-terminated field exceeds %d bytes", maxEnterFieldBytes)
 		}
 		buf = append(buf, b)
 	}
@@ -3179,6 +3283,30 @@ func (c *controlServer) handleDeleteFrame(w http.ResponseWriter, r *http.Request
 	}
 	framePath := framePathForNamespaceUUID(user, frameID)
 
+	// Serialize deletion with new target-frame sessions. The reservation is
+	// visible in the manager before checking active refs, so no enter/session
+	// can acquire the frame between the ownership check and btrfs removal.
+	deleteReserved, activeSessions := controlServers.beginDeleteFrame(framePath)
+	if !deleteReserved {
+		writeJSON(w, http.StatusConflict, DeleteFrameResponse{
+			Status: "error", Message: "frame is already stopping or being deleted",
+		})
+		return
+	}
+	deleteCommitted := false
+	defer func() {
+		if !deleteCommitted {
+			controlServers.endDeleteFrame(framePath)
+		}
+	}()
+	if activeSessions != 0 {
+		writeJSON(w, http.StatusConflict, DeleteFrameResponse{
+			Status:  "error",
+			Message: fmt.Sprintf("frame %s has %d active session(s); close them before deleting", frameID, activeSessions),
+		})
+		return
+	}
+
 	// Prevent deleting the current frame.
 	if framePath == c.rootFS {
 		writeJSON(w, http.StatusBadRequest, DeleteFrameResponse{
@@ -3206,27 +3334,24 @@ func (c *controlServer) handleDeleteFrame(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Delete nested subvolumes first (home, work, id) if they exist
-	homePath := filepath.Join(framePath, "home")
-	workPath := filepath.Join(framePath, "work")
-	idPath := filepath.Join(framePath, "id")
-
-	if isSubvolume(homePath) {
-		if err := btrfsDeleteSubvol(homePath); err != nil {
-			log.Printf("Warning: failed to delete home subvolume: %v", err)
+	// Delete nested subvolumes before the frame. Do not delete the parent if a
+	// child failed: preserve the partial tree and surface the exact failures so
+	// a retry can succeed rather than leaving an unexplained stale directory.
+	var nestedDeleteErrs []error
+	for _, path := range []string{
+		filepath.Join(framePath, "home"),
+		filepath.Join(framePath, "work"),
+		filepath.Join(framePath, "id"),
+	} {
+		if isSubvolume(path) {
+			if err := btrfsDeleteSubvol(path); err != nil {
+				nestedDeleteErrs = append(nestedDeleteErrs, fmt.Errorf("delete nested subvolume %s: %w", path, err))
+			}
 		}
 	}
-
-	if isSubvolume(workPath) {
-		if err := btrfsDeleteSubvol(workPath); err != nil {
-			log.Printf("Warning: failed to delete work subvolume: %v", err)
-		}
-	}
-
-	if isSubvolume(idPath) {
-		if err := btrfsDeleteSubvol(idPath); err != nil {
-			log.Printf("Warning: failed to delete id subvolume: %v", err)
-		}
+	if err := errors.Join(nestedDeleteErrs...); err != nil {
+		writeJSON(w, http.StatusInternalServerError, DeleteFrameResponse{Status: "error", Message: err.Error()})
+		return
 	}
 
 	// Delete the frame directory (btrfs subvolume)
@@ -3252,6 +3377,8 @@ func (c *controlServer) handleDeleteFrame(w http.ResponseWriter, r *http.Request
 		}
 	}
 
+	controlServers.releaseDeleteFrame(framePath)
+	deleteCommitted = true
 	log.Printf("Deleted frame %s (refs %v, user %s)", framePath, refNames, user)
 
 	writeJSON(w, http.StatusOK, DeleteFrameResponse{
