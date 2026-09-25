@@ -49,6 +49,22 @@ func TestResolveEnterFramePathValidatesNamespaceAndExistence(t *testing.T) {
 	}
 }
 
+func TestControlServerManagerDeleteReservationRequiresNoSessions(t *testing.T) {
+	rootFS := filepath.Join(t.TempDir(), "frame")
+	if err := os.MkdirAll(filepath.Join(rootFS, "id"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	manager := &controlServerManager{servers: make(map[string]*managedControlServer)}
+	if _, err := manager.getOrCreateControlServer(rootFS); err != nil {
+		t.Fatal(err)
+	}
+	reserved, sessions := manager.beginDeleteFrame(rootFS)
+	if reserved || sessions != 1 {
+		t.Fatalf("delete reservation with active session = (%v, %d), want (false, 1)", reserved, sessions)
+	}
+	manager.releaseControlServer(rootFS)
+}
+
 func TestControlServerManagerDeleteReservationBlocksAcquisition(t *testing.T) {
 	rootFS := filepath.Join(t.TempDir(), "frame")
 	if err := os.MkdirAll(filepath.Join(rootFS, "id"), 0755); err != nil {

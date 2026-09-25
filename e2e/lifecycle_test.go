@@ -351,6 +351,7 @@ func testFrameFromNonExistentSnap(t *testing.T, d *daemonInstance) {
 func testDeleteRunningFrame(t *testing.T, d *daemonInstance) {
 
 	uuid := createFrameViaDaemon(t, d, "running")
+	createFrameViaDaemon(t, d, "deleter")
 
 	// Open a long-running session against the frame.
 	client, err := dialSSH(t, d, "root@running")
@@ -384,14 +385,16 @@ func testDeleteRunningFrame(t *testing.T, d *daemonInstance) {
 	// Deleting the frame the session is attached to must fail. Issue it from
 	// the running frame (by UUID) so the daemon sees it as the currently active
 	// frame and refuses.
-	out, exit, err := sshExec(t, d, "root@"+uuid, "ts frame --delete "+uuid)
+	out, exit, err := sshExec(t, d, "root@deleter", "ts frame --delete "+uuid)
 	if err != nil {
 		t.Fatalf("sshExec: %v", err)
 	}
 	if exit == 0 {
-		t.Errorf("ts frame --delete of running frame: expected non-zero exit, got 0 (out=%q)", out)
+		t.Errorf("ts frame --delete of active frame: expected non-zero exit, got 0 (out=%q)", out)
+	} else if !strings.Contains(strings.ToLower(out), "active session") && !strings.Contains(strings.ToLower(out), "already stopping") {
+		t.Errorf("delete of active frame failed for an unexpected reason: %q", out)
 	} else {
-		t.Logf("delete of running frame correctly failed (exit=%d): %q", exit, strings.TrimSpace(out))
+		t.Logf("delete of frame with active session correctly refused: %q", strings.TrimSpace(out))
 	}
 
 	// Close the session and confirm the frame is still listed (delete was rejected).

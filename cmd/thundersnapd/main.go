@@ -269,6 +269,9 @@ func (m *controlServerManager) beginDeleteFrame(rootFS string) (bool, int) {
 		m.servers[rootFS] = ms
 	}
 	if ms.stopping || ms.deleting || ms.refCount != 0 {
+		if ms.server == nil && ms.refCount == 0 && !ms.stopping && !ms.deleting {
+			delete(m.servers, rootFS)
+		}
 		return false, ms.refCount
 	}
 	ms.deleting = true
