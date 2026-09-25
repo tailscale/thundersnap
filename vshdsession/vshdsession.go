@@ -268,11 +268,17 @@ func servePipe(conn io.Writer, reader io.Reader, cmd *exec.Cmd, postStart func(p
 	// (e.g. `while true; do :; done`, as used by autorun) would otherwise
 	// keep running forever, orphaned after its peer is gone. This mirrors the
 	// SIGHUP servePTY sends when the pty output stream ends, and is the
-	// standard "remote command dies on SSH disconnect" behaviour. An empty
-	// FrameStdin is a normal stdin EOF (the daemon sends it as soon as its
-	// own stdin ends for an exec session) and must NOT kill the child.
+	// standard "remote command dies on SSH disconnect" behaviour.
+	//
+	// An empty FrameStdin is a normal stdin EOF (the daemon sends it as soon
+	// as its own stdin ends for an exec session) and must NOT kill the child.
+	// But we must keep reading after delivering that EOF: the child may be a
+	// non-stdin-reading command (autorun) that keeps running, and a later
+	// connection close (e.g. autorun --stop) is the only signal that should
+	// tear it down. Returning here would orphan it with no one left watching.
 	go func() {
 		defer stdin.Close()
+		stdinEOF := false
 		for {
 			typ, payload, err := vshdproto.ReadFrame(reader)
 			if err != nil {
@@ -281,9 +287,15 @@ func servePipe(conn io.Writer, reader io.Reader, cmd *exec.Cmd, postStart func(p
 			}
 			switch typ {
 			case vshdproto.FrameStdin:
-				// Empty FrameStdin is the EOF marker from the daemon.
-				if len(payload) == 0 {
-					return
+				if !stdinEOF && len(payload) == 0 {
+					// EOF marker: close the child's stdin but keep watching
+					// the connection for a later disconnect.
+					stdinEOF = true
+					stdin.Close()
+					continue
+				}
+				if stdinEOF {
+					continue
 				}
 				if _, werr := stdin.Write(payload); werr != nil {
 					return

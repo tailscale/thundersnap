@@ -31,6 +31,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/mdlayher/vsock"
 	"github.com/tailscale/thundersnap/cgroup"
@@ -197,6 +198,16 @@ func readField(reader *bufio.Reader) (string, error) {
 const vsockPort = 5222
 
 var connectionID uint64
+
+// innerSessionShutdownGrace is how long host vshd waits, after closing the
+// inner session-serve's stdin, for that endpoint to exit on its own. The inner
+// endpoint runs the real user command in its own session (setsid) and kills
+// that whole group before exiting; giving it this window is what makes
+// disconnect cleanup deterministic for detached grandchildren (including
+// autorun processes) instead of racing its teardown with a SIGKILL to its
+// wrapping process group. 3s comfortably exceeds the 2s SIGHUP->SIGKILL
+// escalation the inner endpoint itself applies to commands that ignore SIGHUP.
+const innerSessionShutdownGrace = 3 * time.Second
 
 // monitorLifecycleFd reads from the given fd until EOF (or error), then exits
 // the process. This ties vshd's lifetime to the parent: the parent creates a
@@ -455,22 +466,38 @@ func spliceContainerSession(id uint64, conn io.Writer, reader io.Reader, cmd *ex
 	}
 	log.Printf("[conn %d] container session started with PID %d", id, cmd.Process.Pid)
 
-	killSession := func() {
+	// waited closes once the inner session-serve exits. The inner endpoint runs
+	// the real user command in its own session (setsid) and kills that whole
+	// group before it exits, so waiting for it to exit — rather than racing its
+	// teardown with a SIGKILL to its wrapping process group — is what reaps
+	// detached grandchildren (e.g. backgrounded autorun loops) deterministically.
+	waited := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(waited)
+	}()
+
+	// Client -> inner ts: copy the raw TLV byte stream to the child's stdin.
+	// On EOF close stdin so the inner session-serve notices the peer is gone and
+	// reaps its own child session. In cgroup-environments a session leaf covers
+	// the whole tree and is killed immediately; otherwise we give the inner
+	// endpoint a grace period to exit on its own before force-killing its
+	// group, because that group does not contain its inner child session.
+	go func() {
+		io.Copy(stdin, reader)
+		stdin.Close()
 		if postDisconnect != nil {
 			postDisconnect()
 			return
 		}
-		// Nested or namespace-relative cgroup setups cannot create a session leaf.
-		// The wrapper retains a shared process group across nsenter, so killing the
-		// group also closes the inner protocol endpoint and triggers its own reap.
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	}
-
-	// Client -> inner ts: copy the raw TLV byte stream to the child's stdin.
-	go func() {
-		io.Copy(stdin, reader)
-		stdin.Close()
-		killSession()
+		select {
+		case <-waited:
+			// Inner endpoint exited on its own, having reaped its child group.
+		case <-time.After(innerSessionShutdownGrace):
+			log.Printf("[conn %d] inner session-serve did not exit after stdin close; killing it", id)
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			<-waited
+		}
 	}()
 
 	// Inner ts -> client: copy the raw TLV byte stream (stdout, stderr frames,
@@ -478,8 +505,8 @@ func spliceContainerSession(id uint64, conn io.Writer, reader io.Reader, cmd *ex
 	io.Copy(conn, stdout)
 
 	// The inner ts already framed and sent FrameExit before closing stdout, so
-	// just reap the child.
-	cmd.Wait()
+	// just wait for it to exit (observed via waited) before tearing down.
+	<-waited
 	log.Printf("[conn %d] container session exited", id)
 }
 
