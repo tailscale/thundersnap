@@ -1218,6 +1218,22 @@ func forwardMaxConns() int64 {
 	return 0
 }
 
+// reserveForwardConn atomically reserves one slot, including while the backend
+// dial is in progress. This prevents simultaneous SYNs from all observing the
+// same available capacity. A successful reservation must be released exactly
+// once by the caller.
+func reserveForwardConn(max int64) bool {
+	for {
+		active := forwardActiveConns.Load()
+		if max > 0 && active >= max {
+			return false
+		}
+		if forwardActiveConns.CompareAndSwap(active, active+1) {
+			return true
+		}
+	}
+}
+
 // localhostForwardHandler returns a tsnet fallback TCP handler that forwards
 // tailnet connections destined for ports >= 1024 to the host's loopback
 // interface on the same port. Ports below 1024 are left to existing behavior;
@@ -1234,19 +1250,20 @@ func localhostForwardHandler() func(src, dst netip.AddrPort) (func(net.Conn), bo
 		if dst.Port() < 1024 {
 			return nil, false // not our concern; preserve existing behavior
 		}
-		if max := forwardMaxConns(); max > 0 && forwardActiveConns.Load() >= max {
+		max := forwardMaxConns()
+		if !reserveForwardConn(max) {
 			log.Printf("localhost forward: rejecting %s -> %s: at connection limit %d", src, dst, max)
 			return nil, true // RST -> connection refused
 		}
 
 		backend, err := dialLoopback(dst.Port())
 		if err != nil {
+			forwardActiveConns.Add(-1)
 			log.Printf("localhost forward: %s -> %s: dial loopback: %v", src, dst, err)
 			return nil, true // RST -> connection refused
 		}
 
 		return func(client net.Conn) {
-			forwardActiveConns.Add(1)
 			defer forwardActiveConns.Add(-1)
 			proxyTCP(client, backend)
 		}, true
@@ -1323,20 +1340,20 @@ func serveTestForwardListener(ln net.Listener) {
 			return
 		}
 		go func(c net.Conn) {
-			port := uint16(c.LocalAddr().(*net.TCPAddr).Port)
-			if max := forwardMaxConns(); max > 0 && forwardActiveConns.Load() >= max {
+			max := forwardMaxConns()
+			if !reserveForwardConn(max) {
 				log.Printf("test forward listener: rejecting %s: at connection limit %d", c.RemoteAddr(), max)
 				c.Close()
 				return
 			}
+			defer forwardActiveConns.Add(-1)
+			port := uint16(c.LocalAddr().(*net.TCPAddr).Port)
 			backend, err := dialLoopback(port)
 			if err != nil {
 				log.Printf("test forward listener: %s -> loopback:%d: %v", c.RemoteAddr(), port, err)
 				c.Close()
 				return
 			}
-			forwardActiveConns.Add(1)
-			defer forwardActiveConns.Add(-1)
 			proxyTCP(c, backend)
 		}(conn)
 	}

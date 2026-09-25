@@ -4,6 +4,8 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -161,6 +163,57 @@ func TestLocalhostForwardHandlerPreservesPrivilegedPorts(t *testing.T) {
 // TestLocalhostForwardHandlerConnectionLimit verifies --forward-max-conns is
 // enforced: once the active connection count reaches the limit, the next
 // connection is refused (nil, true) before the loopback dial.
+func TestReserveForwardConnConcurrentLimit(t *testing.T) {
+	old := forwardActiveConns.Swap(0)
+	defer forwardActiveConns.Store(old)
+
+	const max = 4
+	const arrivals = 64
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var accepted atomic.Int64
+	for i := 0; i < arrivals; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if reserveForwardConn(max) {
+				accepted.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if got := accepted.Load(); got != max {
+		t.Fatalf("reservations = %d, want exactly %d", got, max)
+	}
+	if got := forwardActiveConns.Load(); got != max {
+		t.Fatalf("active reservations = %d, want %d", got, max)
+	}
+	forwardActiveConns.Add(-max)
+}
+
+func TestLocalhostForwardHandlerDialFailureReleasesSlot(t *testing.T) {
+	old := forwardActiveConns.Swap(0)
+	defer forwardActiveConns.Store(old)
+	one := 1
+	oldMax := flagForwardMaxConns
+	flagForwardMaxConns = &one
+	defer func() { flagForwardMaxConns = oldMax }()
+
+	port := freeLoopbackPort(t)
+	inner, intercept := localhostForwardHandler()(
+		netip.MustParseAddrPort("100.64.0.1:40000"),
+		netip.AddrPortFrom(netip.MustParseAddr("100.64.0.2"), port),
+	)
+	if !intercept || inner != nil {
+		t.Fatalf("closed backend result: callback-nil=%v intercept=%v, want true, true", inner == nil, intercept)
+	}
+	if got := forwardActiveConns.Load(); got != 0 {
+		t.Fatalf("active reservations after dial failure = %d, want 0", got)
+	}
+}
+
 func TestLocalhostForwardHandlerConnectionLimit(t *testing.T) {
 	old := flagForwardMaxConns
 	one := 1
