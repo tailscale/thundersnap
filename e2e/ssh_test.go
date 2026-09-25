@@ -35,6 +35,9 @@ type daemonInstance struct {
 
 	keepersMu sync.Mutex
 	keepers   map[string]*keeper // keyed by SSH user string
+
+	connsMu sync.Mutex
+	conns   map[string]*ssh.Client // shared command connections, keyed by SSH user string
 }
 
 // keeper holds an idle SSH session whose only job is to keep a frame's live
@@ -186,6 +189,7 @@ func (d *daemonInstance) waitReady(timeout time.Duration) error {
 
 func (d *daemonInstance) killAbruptly() {
 	d.closeKeepers()
+	d.closeConns()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.stopped {
@@ -232,6 +236,41 @@ func sshConfig(user string) *ssh.ClientConfig {
 		User:            user,
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
 		Timeout:         10 * time.Second,
+	}
+}
+
+// dial returns a shared SSH connection for user, dialing once per user and
+// caching it for the daemon's lifetime. Callers must NOT close the returned
+// client (closeConns does that at teardown); they open a new session/channel
+// per command instead. Reusing the transport this way eliminates the
+// TCP + SSH handshake + auth round-trips repeated by every sshExec/sshPtyRun,
+// while each command still gets its own vshd session (so the daemon's
+// per-session container refcounting is untouched).
+func (d *daemonInstance) dial(user string) (*ssh.Client, error) {
+	d.connsMu.Lock()
+	defer d.connsMu.Unlock()
+	if d.conns == nil {
+		d.conns = make(map[string]*ssh.Client)
+	}
+	if c, ok := d.conns[user]; ok {
+		return c, nil
+	}
+	c, err := ssh.Dial("tcp", d.addr, sshConfig(user))
+	if err != nil {
+		return nil, err
+	}
+	d.conns[user] = c
+	return c, nil
+}
+
+// closeConns closes every cached command connection.
+func (d *daemonInstance) closeConns() {
+	d.connsMu.Lock()
+	conns := d.conns
+	d.conns = nil
+	d.connsMu.Unlock()
+	for _, c := range conns {
+		c.Close()
 	}
 }
 
@@ -330,12 +369,10 @@ func sshExec(t *testing.T, d *daemonInstance, user string, cmd string) (string, 
 	d.closeKeepersIfDestructive(cmd)
 	d.ensureKeeper(user)
 
-	config := sshConfig(user)
-	client, err := ssh.Dial("tcp", d.addr, config)
+	client, err := d.dial(user)
 	if err != nil {
 		return "", -1, fmt.Errorf("dial: %w", err)
 	}
-	defer client.Close()
 
 	session, err := client.NewSession()
 	if err != nil {
@@ -365,12 +402,10 @@ func sshExecSplit(t *testing.T, d *daemonInstance, user string, cmd string) (std
 	d.closeKeepersIfDestructive(cmd)
 	d.ensureKeeper(user)
 
-	config := sshConfig(user)
-	client, err := ssh.Dial("tcp", d.addr, config)
+	client, err := d.dial(user)
 	if err != nil {
 		return "", "", -1, fmt.Errorf("dial: %w", err)
 	}
-	defer client.Close()
 
 	session, err := client.NewSession()
 	if err != nil {
@@ -445,12 +480,10 @@ func sshPtyRun(t *testing.T, d *daemonInstance, user, cmd string) (string, int, 
 	d.closeKeepersIfDestructive(cmd)
 	d.ensureKeeper(user)
 
-	config := sshConfig(user)
-	client, err := ssh.Dial("tcp", d.addr, config)
+	client, err := d.dial(user)
 	if err != nil {
 		return "", -1, fmt.Errorf("dial: %w", err)
 	}
-	defer client.Close()
 	session, err := client.NewSession()
 	if err != nil {
 		return "", -1, fmt.Errorf("new session: %w", err)
@@ -589,13 +622,13 @@ func installBusyboxAppletsInFrame(t *testing.T, d *daemonInstance, refName strin
 	// running and break tests that assert a frame returns to "stopped" once its
 	// sessions drain.
 
-	// Connect once and reuse the connection for both the SFTP upload and the
-	// in-container symlink exec.
-	conn, err := ssh.Dial("tcp", d.addr, sshConfig(user))
+	// Reuse the pooled command connection for both the SFTP upload and the
+	// in-container symlink exec (d.dial never hands out a client the caller
+	// should close; closeConns tears the pool down at daemon teardown).
+	conn, err := d.dial(user)
 	if err != nil {
 		t.Fatalf("sftp dial: %v", err)
 	}
-	defer conn.Close()
 
 	sc, err := sftp.NewClient(conn)
 	if err != nil {
