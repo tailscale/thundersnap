@@ -45,6 +45,10 @@ A transport is not a session, and a session is not the lifetime of its VM.
    to a validated frame ID under the caller's namespace, reject traversal and
    missing/deleted frames, and test authorization and concurrent enter/delete.
    Prefer typed frame/session handles to implicit path-keyed ownership.
+   Progress: `/enter` now validates canonical frame UUIDs under the caller's
+   namespace, rejects absent targets, and acquires the target control-server
+   ref before preparation. Frame deletion/session synchronization and broader
+   authorization/concurrent enter-delete coverage remain open.
 
 ## P1 — resource bounds / operational recovery
 
@@ -56,6 +60,9 @@ A transport is not a session, and a session is not the lifetime of its VM.
    arrivals, failed backend dials and half-closes. Apply connection deadlines
    and request-size limits to control-socket/vsock request parsing; the vsock
    response writer buffers its whole response in memory (`thundersnap/vm.go`).
+   Progress: forward slot reservation is atomic and released on dial/proxy exits;
+   concurrent and failed-dial tests pass. Control/vsock deadlines and size limits
+   plus bounded vsock response streaming remain.
 
 6. **Recover orphaned snapshots and stale sessions after abnormal exits.** As
    already tracked in `TODO.md`, `.tmp` btrfs snapshots and sidecars survive a
