@@ -570,8 +570,7 @@ func testFrameHomeWorkSymlink(t *testing.T, d *daemonInstance) {
 	// Not-overwritten: put a real dir at /home/work, snap, fork from the snap,
 	// and confirm the forked frame keeps the dir (no symlink clobbering it).
 	// rm/mkdir are external, so install busybox applets for them.
-	installBusyboxAppletInFrame(t, d, "syml", "rm")
-	installBusyboxAppletInFrame(t, d, "syml", "mkdir")
+	installBusyboxAppletsInFrame(t, d, "syml", "rm", "mkdir")
 	if out, exit, err := sshExec(t, d, "root@syml", "rm -f /home/work && mkdir /home/work && echo keep > /home/work/keep.txt"); err != nil || exit != 0 {
 		t.Fatalf("replace /home/work with dir: err=%v exit=%d out=%q", err, exit, out)
 	}

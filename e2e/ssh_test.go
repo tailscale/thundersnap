@@ -518,44 +518,80 @@ func parseFrameUUID(t *testing.T, output string) string {
 	return ""
 }
 
-// installBusyboxAppletInFrame installs a busybox applet (e.g. "su", "stty")
-// into a frame's /bin directory over the daemon's own SFTP subsystem, the
-// same way a real user's scp/sftp client would. This is a workaround for
-// tests that need external commands that can't be replaced with shell
-// builtins, but it goes through the daemon rather than writing to the
-// frame's underlying btrfs subvolume directly.
+// busyboxStaticBytes reads the host busybox-static binary once per run.
+// installBusyboxAppletsInFrame uploads it to each frame once and symlinks the
+// applet names to it; reading and uploading ~2MB per applet (as the old
+// per-applet install did) added up to tens of MB of SFTP traffic across the
+// suite for no reason.
+var (
+	busyboxStaticOnce sync.Once
+	busyboxStaticData []byte
+	busyboxStaticErr  error
+)
+
+func busyboxStaticBytes() ([]byte, error) {
+	busyboxStaticOnce.Do(func() {
+		// Prefer busybox-static over busybox because nil:nil:nil frames start
+		// as empty btrfs subvolumes with no /lib64 — a dynamically-linked
+		// busybox would fail to exec inside the container with "no such file
+		// or directory" (the kernel's ELF loader can't find the interpreter
+		// /lib64/ld-linux-x86-64.so.2, not the binary itself). busybox-static
+		// has no interpreter dependency and runs anywhere.
+		//
+		// On Debian, `apt-get install busybox-static` provides /usr/bin/busybox
+		// as a static binary. The `busybox` package provides a dynamic binary
+		// which won't work in minimal containers.
+		busybox, err := exec.LookPath("busybox-static")
+		if err != nil {
+			busybox, err = exec.LookPath("busybox")
+		}
+		if err != nil {
+			busyboxStaticErr = err
+			return
+		}
+		busyboxStaticData, busyboxStaticErr = os.ReadFile(busybox)
+	})
+	return busyboxStaticData, busyboxStaticErr
+}
+
+// installBusyboxAppletsInFrame installs busybox into a frame's /bin over the
+// daemon's own SFTP subsystem (the same transport a real scp/sftp client would
+// use), then creates one relative symlink per applet name inside a single
+// container session. This is a workaround for tests that need external
+// commands that can't be replaced with shell builtins, but it goes through the
+// daemon rather than writing to the frame's underlying btrfs subvolume
+// directly.
+//
+// The binary is uploaded once per frame and the symlinks are made inside the
+// container with busybox's own `ln` (busybox dispatches on argv[0], so each
+// symlink is a full applet). Doing this in one upload + one exec instead of a
+// full SFTP round-trip per applet avoids re-uploading the whole binary and
+// rebooting the frame's container for every applet.
 //
 // NOTE: This is a transitional helper. Ideally, tests should not need to
 // install anything into frames at all. Once busybox is added to the daemon's
 // libexec and auto-copied to frames, this function should be removed.
-func installBusyboxAppletInFrame(t *testing.T, d *daemonInstance, refName, applet string) {
+func installBusyboxAppletsInFrame(t *testing.T, d *daemonInstance, refName string, applets ...string) {
 	t.Helper()
-
-	// Find busybox on the host. We prefer busybox-static over busybox because
-	// nil:nil:nil frames start as empty btrfs subvolumes with no /lib64 — a
-	// dynamically-linked busybox would fail to exec inside the container with
-	// "no such file or directory" (the kernel's ELF loader can't find the
-	// interpreter /lib64/ld-linux-x86-64.so.2, not the binary itself).
-	// busybox-static has no interpreter dependency and runs anywhere.
-	//
-	// On Debian, `apt-get install busybox-static` provides /usr/bin/busybox
-	// as a static binary. The `busybox` package provides a dynamic binary
-	// which won't work in minimal containers.
-	busybox, err := exec.LookPath("busybox-static")
-	if err != nil {
-		busybox, err = exec.LookPath("busybox")
-		if err != nil {
-			t.Fatalf("busybox required for this test (install busybox-static: %v)", err)
-		}
-	}
-	data, err := os.ReadFile(busybox)
-	if err != nil {
-		t.Fatalf("read busybox: %v", err)
+	if len(applets) == 0 {
+		return
 	}
 
-	// Connect as root and upload over SFTP, the same transport a real scp/sftp
-	// client would use.
-	conn, err := ssh.Dial("tcp", d.addr, sshConfig("root@"+refName))
+	data, err := busyboxStaticBytes()
+	if err != nil {
+		t.Fatalf("busybox required for this test (install busybox-static: %v)", err)
+	}
+
+	user := "root@" + refName
+	// NOTE: no keeper here. The upload is host-side SFTP (no container boot),
+	// and the single symlink `ln` exec below is the only container session, so
+	// there is nothing to keep warm; adding a keeper would leave the frame
+	// running and break tests that assert a frame returns to "stopped" once its
+	// sessions drain.
+
+	// Connect once and reuse the connection for both the SFTP upload and the
+	// in-container symlink exec.
+	conn, err := ssh.Dial("tcp", d.addr, sshConfig(user))
 	if err != nil {
 		t.Fatalf("sftp dial: %v", err)
 	}
@@ -565,24 +601,56 @@ func installBusyboxAppletInFrame(t *testing.T, d *daemonInstance, refName, apple
 	if err != nil {
 		t.Fatalf("sftp client: %v", err)
 	}
-	defer sc.Close()
 
-	dst := "/bin/" + applet
+	// Upload the shared busybox binary once per frame.
+	dst := "/bin/busybox"
 	f, err := sc.Create(dst)
 	if err != nil {
+		sc.Close()
 		t.Fatalf("sftp create %s: %v", dst, err)
 	}
 	if _, err := f.Write(data); err != nil {
 		f.Close()
+		sc.Close()
 		t.Fatalf("sftp write %s: %v", dst, err)
 	}
 	if err := f.Close(); err != nil {
+		sc.Close()
 		t.Fatalf("sftp close %s: %v", dst, err)
 	}
 	if err := sc.Chmod(dst, 0755); err != nil {
+		sc.Close()
 		t.Fatalf("sftp chmod %s: %v", dst, err)
 	}
-	t.Logf("Installed busybox applet %s in frame %s via SFTP", applet, refName)
+	if err := sc.Close(); err != nil {
+		t.Fatalf("sftp close client: %v", err)
+	}
+
+	// Create the applet symlinks inside the container in one shell command.
+	// Relative links must be made by busybox's ln inside the container root:
+	// the daemon's SFTP Symlink handler resolves targets to absolute host
+	// paths, which are meaningless once chrooted.
+	var outBuf, errBuf strings.Builder
+	sess, err := conn.NewSession()
+	if err != nil {
+		t.Fatalf("symlink session: %v", err)
+	}
+	sess.Stdout = &outBuf
+	sess.Stderr = &errBuf
+	cmd := fmt.Sprintf("for d in %s; do /bin/busybox ln -sf busybox /bin/$d; done", strings.Join(applets, " "))
+	if err := sess.Run(cmd); err != nil {
+		t.Fatalf("busybox applet symlink: %v (stdout=%q stderr=%q)", err, outBuf.String(), errBuf.String())
+	}
+	sess.Close()
+	t.Logf("Installed busybox applets %v in frame %s (1 upload + 1 exec)", applets, refName)
+}
+
+// installBusyboxAppletInFrame installs a single busybox applet (see
+// installBusyboxAppletsInFrame). Kept as a thin wrapper for the many
+// single-applet call sites.
+func installBusyboxAppletInFrame(t *testing.T, d *daemonInstance, refName, applet string) {
+	t.Helper()
+	installBusyboxAppletsInFrame(t, d, refName, applet)
 }
 
 // snapProgressStats holds parsed stats from a single component's progress output.
@@ -1301,8 +1369,7 @@ func testSSHContainerPtyRawNoCRInjection(t *testing.T, d *daemonInstance) {
 	// Install busybox applets needed for this test. We need stty (to set raw mode)
 	// which is an external command - no shell builtin can do this.
 	// TODO: Once busybox is in libexec and auto-copied to frames, remove this.
-	installBusyboxAppletInFrame(t, d, "rawframe", "stty")
-	installBusyboxAppletInFrame(t, d, "rawframe", "printf")
+	installBusyboxAppletsInFrame(t, d, "rawframe", "stty", "printf")
 
 	// Open an interactive PTY session as root (root runs /bin/sh -l directly).
 	client, session, err := sshInteractive(t, d, "root@rawframe")
@@ -1461,8 +1528,7 @@ func testContainerNamespaceSetup(t *testing.T, d *daemonInstance) {
 	// with EPERM because the kernel denies user namespace creation when the
 	// process root is set via chroot() rather than pivot_root(). This is a
 	// security measure to prevent container escapes via user namespaces.
-	installBusyboxAppletInFrame(t, d, "nstest", "unshare")
-	installBusyboxAppletInFrame(t, d, "nstest", "echo")
+	installBusyboxAppletsInFrame(t, d, "nstest", "unshare", "echo")
 	output, exitCode, err = sshExec(t, d, "root@nstest", "/bin/unshare -U echo OK")
 	if err != nil {
 		t.Fatalf("sshExec failed: %v", err)

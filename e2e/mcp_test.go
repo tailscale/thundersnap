@@ -351,21 +351,13 @@ func createFrameForMCP(t *testing.T, d *daemonInstance, refName string) string {
 	return createFrameViaDaemon(t, d, refName)
 }
 
-// installBusyboxAppletsInFrame installs the named busybox applets into a
-// frame's /bin over the daemon's SFTP subsystem. A nil:nil:nil frame ships
-// only the `ts` binary (plus /bin/sh and /bin/su symlinks to it); the MCP
-// view/bash tool command builders call out to standard POSIX utilities
-// (awk, find, head, sort, ...), so the e2e harness must install them the same
-// way the rest of the suite does (see installBusyboxAppletInFrame). Each
-// applet is a copy of the host's busybox-static, which dispatches on argv[0].
-// create_file and str_replace are host-side and need no in-frame utilities.
-func installBusyboxAppletsInFrame(t *testing.T, d *daemonInstance, refName string, applets ...string) {
-	t.Helper()
-	for _, a := range applets {
-		installBusyboxAppletInFrame(t, d, refName, a)
-	}
-}
-
+// installBusyboxAppletsInFrame is defined in ssh_test.go (single upload of the
+// busybox binary, then one in-container `ln` for each applet). A nil:nil:nil
+// frame ships only the `ts` binary (plus /bin/sh and /bin/su symlinks to it),
+// but the MCP view/bash tool command builders call out to standard POSIX
+// utilities (awk, find, head, sort, ...), so the e2e harness installs them the
+// same way the rest of the suite does. create_file and str_replace are
+// host-side and need no in-frame utilities.
 // mcpFrameApplets are the POSIX utilities the MCP tool command builders
 // invoke inside a frame. They are installed once per frame so the bash/view
 // tools work in a minimal nil:nil:nil frame (which has only `ts`). create_file
