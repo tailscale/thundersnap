@@ -26,6 +26,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -157,7 +158,49 @@ func (q *snapQueue) updateFrameMetaLocked(frame string, mutator func(*frames.Fra
 // initSnapQueue starts the background indexing worker. Called from main once
 // --data-dir is resolved.
 func initSnapQueue() {
+	if err := cleanupOrphanedSnapArtifacts(*flagSnapsDir); err != nil {
+		log.Printf("warning: clean orphaned snapshot artifacts: %v", err)
+	}
 	go globalSnapQueue.run()
+}
+
+// cleanupOrphanedSnapArtifacts removes temporary snapshot captures left by a
+// previous daemon incarnation. Jobs are process-local and no indexing worker
+// has started yet, so every .tmp capture present here is orphaned. Only exact
+// capture names and their known sidecars are touched; finalized snapshots are
+// never matched.
+func cleanupOrphanedSnapArtifacts(snapsDir string) error {
+	entries, err := os.ReadDir(snapsDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("read snap dir %s: %w", snapsDir, err)
+	}
+	var cleanupErrs []error
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".tmp") {
+			continue
+		}
+		path := filepath.Join(snapsDir, name)
+		if entry.IsDir() && btrfsutil.IsSubvolume(path) {
+			if err := btrfsutil.DeleteSubvol(path); err != nil {
+				cleanupErrs = append(cleanupErrs, fmt.Errorf("delete orphan snapshot %s: %w", path, err))
+				continue
+			}
+		} else if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			cleanupErrs = append(cleanupErrs, fmt.Errorf("remove orphan snapshot artifact %s: %w", path, err))
+			continue
+		}
+		for _, suffix := range []string{".stamp", ".tsm", ".tsc"} {
+			sidecar := path + suffix
+			if err := os.Remove(sidecar); err != nil && !errors.Is(err, os.ErrNotExist) {
+				cleanupErrs = append(cleanupErrs, fmt.Errorf("remove orphan sidecar %s: %w", sidecar, err))
+			}
+		}
+	}
+	return errors.Join(cleanupErrs...)
 }
 
 // run is the single indexing worker. It processes jobs in FIFO order, which

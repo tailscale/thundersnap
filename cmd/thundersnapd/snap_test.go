@@ -10,9 +10,31 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestCleanupOrphanedSnapArtifacts(t *testing.T) {
+	snapsDir := t.TempDir()
+	for _, name := range []string{"job-1.tmp", "job-1.tmp.stamp", "job-1.tmp.tsm", "job-1.tmp.tsc", "keep-snapshot.tsm"} {
+		if err := os.WriteFile(filepath.Join(snapsDir, name), []byte("test"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := cleanupOrphanedSnapArtifacts(snapsDir); err != nil {
+		t.Fatalf("cleanup orphan artifacts: %v", err)
+	}
+	for _, name := range []string{"job-1.tmp", "job-1.tmp.stamp", "job-1.tmp.tsm", "job-1.tmp.tsc"} {
+		if _, err := os.Stat(filepath.Join(snapsDir, name)); !os.IsNotExist(err) {
+			t.Errorf("orphan artifact %s remains: %v", name, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(snapsDir, "keep-snapshot.tsm")); err != nil {
+		t.Errorf("finalized snapshot was removed: %v", err)
+	}
+}
 
 // TestControlResponseWriter verifies that the custom response writer
 // correctly formats HTTP responses for JSON payloads.
