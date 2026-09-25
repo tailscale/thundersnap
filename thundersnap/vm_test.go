@@ -5,6 +5,7 @@ package thundersnap
 
 import (
 	"bufio"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -71,6 +72,14 @@ func TestControlHandlerReplacementConcurrent(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestVsockResponseWriterBoundsBody(t *testing.T) {
+	w := &vsockResponseWriter{headers: make(http.Header)}
+	w.body = make([]byte, maxVsockResponseBytes-1)
+	if n, err := w.Write([]byte("xx")); n != 0 || !errors.Is(err, errVsockResponseTooLarge) {
+		t.Fatalf("oversize Write = (%d, %v), want (0, too-large)", n, err)
+	}
 }
 
 // TestMonitorEventsPanic verifies that a guest "panic" event closes the

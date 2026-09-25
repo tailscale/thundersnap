@@ -7,6 +7,7 @@ package thundersnap
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -537,6 +538,7 @@ func (s *VMSession) handleVsockConnection(conn net.Conn) {
 	defer conn.Close()
 
 	// Parse the single HTTP request (request line + headers).
+	_ = conn.SetReadDeadline(time.Now().Add(30 * time.Second))
 	reader := bufio.NewReader(conn)
 	req, err := http.ReadRequest(reader)
 	if err != nil {
@@ -546,7 +548,12 @@ func (s *VMSession) handleVsockConnection(conn net.Conn) {
 		return
 	}
 
-	// Create a response writer that buffers and writes to the connection.
+	// Control requests are small JSON messages. Reject bodies beyond the cap
+	// before a handler can allocate from an attacker-controlled Content-Length.
+	req.Body = http.MaxBytesReader(nil, req.Body, 1<<20)
+	_ = conn.SetReadDeadline(time.Time{})
+
+	// Create a response writer with a strict body-memory ceiling.
 	rw := &vsockResponseWriter{
 		conn:    conn,
 		headers: make(http.Header),
@@ -567,6 +574,10 @@ func (s *VMSession) handleVsockConnection(conn net.Conn) {
 }
 
 // vsockResponseWriter implements http.ResponseWriter for vsock connections.
+const maxVsockResponseBytes = 8 << 20
+
+var errVsockResponseTooLarge = errors.New("vsock response exceeds 8 MiB limit")
+
 type vsockResponseWriter struct {
 	conn       net.Conn
 	headers    http.Header
@@ -579,6 +590,9 @@ func (w *vsockResponseWriter) Header() http.Header {
 }
 
 func (w *vsockResponseWriter) Write(data []byte) (int, error) {
+	if len(data) > maxVsockResponseBytes-len(w.body) {
+		return 0, errVsockResponseTooLarge
+	}
 	w.body = append(w.body, data...)
 	return len(data), nil
 }
