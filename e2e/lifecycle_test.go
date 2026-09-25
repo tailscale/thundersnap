@@ -227,6 +227,16 @@ func testFrameFromSnapPreservesContent(t *testing.T, d *daemonInstance) {
 func testFrameHomeWorkSpec(t *testing.T, d *daemonInstance) {
 
 	hwUUID := createFrameViaDaemon(t, d, "hwspec")
+	installBusyboxAppletsInFrame(t, d, "hwspec", "stat")
+	for _, component := range []string{"/home", "/work"} {
+		owner, exit, err := sshExec(t, d, "root@hwspec", fmt.Sprintf("stat -c '%%u:%%g' %s", component))
+		if err != nil || exit != 0 {
+			t.Fatalf("stat %s ownership: err=%v exit=%d output=%q", component, err, exit, owner)
+		}
+		if got, want := strings.TrimSpace(owner), fmt.Sprintf("%d:%d", tsm.ThundersnapUID, tsm.ThundersnapGID); got != want {
+			t.Errorf("%s ownership = %q, want %q", component, got, want)
+		}
+	}
 
 	// Distinct live markers in every component. Do not snap before creating the
 	// child: this catches accidentally using the source frame's stale metadata
