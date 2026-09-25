@@ -4,10 +4,14 @@
 package sftpfs
 
 import (
+	"encoding/binary"
+	"github.com/pkg/sftp"
 	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
+	"time"
 )
 
 // TestToHostPathConfinement is the security-critical test: client paths must map
@@ -83,6 +87,48 @@ func TestListerat(t *testing.T) {
 	if n != 0 || err != io.EOF {
 		t.Errorf("ListAt(past end) = (%d, %v), want (0, EOF)", n, err)
 	}
+}
+
+func TestFilecmdSetstatAccessAndModificationTimes(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "file")
+	if err := os.WriteFile(path, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	atime := time.Unix(1_600_000_000, 0)
+	mtime := time.Unix(1_650_000_000, 0)
+	attrs := &sftp.FileStat{Atime: uint32(atime.Unix()), Mtime: uint32(mtime.Unix())}
+	attrBytes := marshalSetstatTimes(attrs)
+	req := sftp.NewRequest("Setstat", "/file")
+	req.Flags = 0x00000008 // SSH_FILEXFER_ATTR_ACMODTIME
+	req.Attrs = attrBytes
+
+	if err := NewHandler(root, "/", -1, -1).Filecmd(req); err != nil {
+		t.Fatalf("Setstat: %v", err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.ModTime().Equal(mtime) {
+		t.Errorf("mtime = %v, want %v", info.ModTime(), mtime)
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Fatalf("unexpected stat type %T", info.Sys())
+	}
+	gotAtime := time.Unix(stat.Atim.Sec, stat.Atim.Nsec)
+	if !gotAtime.Equal(atime) {
+		t.Errorf("atime = %v, want %v", gotAtime, atime)
+	}
+}
+
+func marshalSetstatTimes(attrs *sftp.FileStat) []byte {
+	b := make([]byte, 8)
+	binary.BigEndian.PutUint32(b[0:4], attrs.Atime)
+	binary.BigEndian.PutUint32(b[4:8], attrs.Mtime)
+	return b
 }
 
 // TestLinkInfo confirms the synthetic readlink FileInfo reports symlink mode and
