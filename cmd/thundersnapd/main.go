@@ -2196,6 +2196,32 @@ func enterSessionEnv(rootFS, uuidStr string) []string {
 	return thundersnapSessionEnv(user, id)
 }
 
+// resolveEnterFramePath validates the frame identifier supplied by /enter and
+// resolves it under the namespace owning rootFS. It intentionally requires a
+// canonical UUID rather than accepting paths, aliases, or relative components.
+func resolveEnterFramePath(rootFS, frameID string) (string, error) {
+	id, err := frameid.Parse(frameID)
+	if err != nil {
+		return "", fmt.Errorf("invalid frame ID %q: %w", frameID, err)
+	}
+	if rootFS == "" {
+		return "", errors.New("control server has no root filesystem")
+	}
+	userFsDir := filepath.Dir(rootFS)
+	framePath := filepath.Join(userFsDir, id.String())
+	if filepath.Dir(framePath) != userFsDir {
+		return "", fmt.Errorf("frame ID %q resolves outside namespace", frameID)
+	}
+	info, err := os.Stat(framePath)
+	if err != nil {
+		return "", fmt.Errorf("stat frame %s: %w", framePath, err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("frame %s is not a directory", framePath)
+	}
+	return framePath, nil
+}
+
 // handleEnter handles the /enter session protocol on port 5224. It performs the
 // full frame setup sequence (same as runContainerSession for SSH) before proxying.
 //
@@ -2253,28 +2279,29 @@ func (c *controlServer) handleEnter(clientConn net.Conn, clientReader *bufio.Rea
 
 	// --- Full frame setup (same as runContainerSession for SSH) ---
 
-	// 1. Resolve UUID to rootFS path
-	// The target frame should be in the same user directory as c.rootFS
-	// (e.g., /home/.../fs/e2e/<targetUUID>).
-	framePath := uuid
-	if !filepath.IsAbs(uuid) && c.rootFS != "" {
-		userFsDir := filepath.Dir(c.rootFS)
-		framePath = filepath.Join(userFsDir, uuid)
-	}
-
-	// 2. Prepare container rootFS (same as SSH path)
-	if err := prepareContainerRootFS(framePath, ""); err != nil {
-		log.Printf("control socket: enter failed to prepare rootfs: %v", err)
+	// 1. Parse and resolve a canonical frame ID strictly beneath the caller's
+	// namespace. The old path accepted absolute paths and traversal strings and
+	// prepared the target before establishing any frame ownership.
+	framePath, err := resolveEnterFramePath(c.rootFS, uuid)
+	if err != nil {
+		log.Printf("control socket: enter rejected frame %q: %v", uuid, err)
 		return
 	}
 
-	// 3. Get or create control server for the target frame (same as SSH path)
+	// 2. Acquire the target control-server reference before mutating/preparing
+	// the frame. This pins its lifecycle against concurrent teardown.
 	_, err = controlServers.getOrCreateControlServer(framePath)
 	if err != nil {
 		log.Printf("control socket: enter failed to create control server: %v", err)
 		return
 	}
 	defer controlServers.releaseControlServer(framePath)
+
+	// 3. Prepare container rootFS (same as SSH path).
+	if err := prepareContainerRootFS(framePath, ""); err != nil {
+		log.Printf("control socket: enter failed to prepare rootfs: %v", err)
+		return
+	}
 
 	// 4. Dial host vshd (same as SSH path)
 	sockPath, err := hostVshd.ensure()

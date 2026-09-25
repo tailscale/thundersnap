@@ -17,6 +17,37 @@ import (
 //
 // This tests the fix for the bug where one SSH session exiting would delete
 // thunder.sock, breaking other concurrent sessions to the same container.
+func TestResolveEnterFramePathValidatesNamespaceAndExistence(t *testing.T) {
+	namespace := t.TempDir()
+	frameID := "01234567-89ab-cdef-0123-456789abcdef"
+	framePath := filepath.Join(namespace, frameID)
+	if err := os.Mkdir(framePath, 0755); err != nil {
+		t.Fatal(err)
+	}
+	controlRoot := filepath.Join(namespace, "control-frame")
+
+	got, err := resolveEnterFramePath(controlRoot, frameID)
+	if err != nil {
+		t.Fatalf("resolve valid frame: %v", err)
+	}
+	if got != framePath {
+		t.Fatalf("resolved path = %q, want %q", got, framePath)
+	}
+
+	for _, invalid := range []string{"../outside", "/etc", "frame/../outside", "not-a-uuid"} {
+		if got, err := resolveEnterFramePath(controlRoot, invalid); err == nil {
+			t.Errorf("resolve invalid frame ID %q unexpectedly succeeded with %q", invalid, got)
+		}
+	}
+	missing := "01234567-89ab-cdef-0123-456789abcdee"
+	if got, err := resolveEnterFramePath(controlRoot, missing); err == nil {
+		t.Errorf("resolve missing frame unexpectedly succeeded with %q", got)
+	}
+	if got, err := resolveEnterFramePath("", frameID); err == nil {
+		t.Errorf("resolve without caller namespace unexpectedly succeeded with %q", got)
+	}
+}
+
 func TestControlServerManagerRefCounting(t *testing.T) {
 	tmpDir := t.TempDir()
 
