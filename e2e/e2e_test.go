@@ -20,12 +20,14 @@
 package e2e
 
 import (
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -148,36 +150,53 @@ func (e *testEnv) requireBinary(name string) string {
 }
 
 func (e *testEnv) cleanup() {
-	// Clean up all btrfs subvolumes under the test root.
-	// Walk the tree, collect all directories, then delete deepest-first.
-	cleanupAllSubvolumes(e.root)
+	if err := cleanupAllSubvolumes(e.root); err != nil {
+		e.t.Errorf("clean up btrfs subvolumes: %v", err)
+	}
 }
 
-func cleanupAllSubvolumes(root string) {
-	// Collect all directories under root (these might be subvolumes)
-	var dirs []string
-	filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+// cleanupAllSubvolumes removes nested subvolumes before the test root is
+// removed by testing.T. On btrfs, a subvolume's root has inode 256; ordinary
+// directories do not. Checking the inode avoids spawning two btrfs commands
+// for every ordinary directory (including those inside test frames).
+func cleanupAllSubvolumes(root string) error {
+	var subvols []string
+	if err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
-			return nil // continue walking
+			return err
 		}
-		if d.IsDir() && path != root {
-			dirs = append(dirs, path)
+		if !d.IsDir() || path == root {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		if !ok {
+			return fmt.Errorf("stat %s: unexpected stat type %T", path, info.Sys())
+		}
+		if stat.Ino == 256 {
+			subvols = append(subvols, path)
 		}
 		return nil
-	})
-
-	// Sort by path length descending (deepest first)
-	sort.Slice(dirs, func(i, j int) bool {
-		return len(dirs[i]) > len(dirs[j])
-	})
-
-	// Try to delete each as a subvolume (make writable first for read-only snapshots)
-	for _, path := range dirs {
-		// Make writable in case it's a read-only snapshot
-		exec.Command("btrfs", "property", "set", "-ts", path, "ro", "false").Run()
-		// Try to delete as subvolume (will fail silently if not a subvolume)
-		exec.Command("btrfs", "subvolume", "delete", path).Run()
+	}); err != nil {
+		return err
 	}
+
+	// A nested subvolume must be deleted before its parent.
+	sort.Slice(subvols, func(i, j int) bool {
+		return len(subvols[i]) > len(subvols[j])
+	})
+	for _, path := range subvols {
+		if out, err := exec.Command("btrfs", "property", "set", "-ts", path, "ro", "false").CombinedOutput(); err != nil {
+			return fmt.Errorf("make %s writable: %w: %s", path, err, out)
+		}
+		if out, err := exec.Command("btrfs", "subvolume", "delete", path).CombinedOutput(); err != nil {
+			return fmt.Errorf("delete %s: %w: %s", path, err, out)
+		}
+	}
+	return nil
 }
 
 func copyFile(src, dst string) error {
