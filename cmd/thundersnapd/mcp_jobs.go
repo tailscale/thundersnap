@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
@@ -517,6 +518,7 @@ func createMCPJobLog(l *mcpJobList, key mcpJobScopeKey, rootFS string) (id, logD
 	if err := os.MkdirAll(logRootHost, 0700); err != nil {
 		return "", "", nil, fmt.Errorf("create job log root: %w", err)
 	}
+	pruneMCPJobLogs(logRootHost, 30*24*time.Hour)
 
 	for {
 		l.mu.Lock()
@@ -537,6 +539,30 @@ func createMCPJobLog(l *mcpJobList, key mcpJobScopeKey, rootFS string) (id, logD
 			return "", "", nil, fmt.Errorf("create combined log: %w", err)
 		}
 		return id, logDirInFrame, combined, nil
+	}
+}
+
+// pruneMCPJobLogs removes log directories older than retention. Jobs have a
+// two-hour hard timeout, so the retention window cannot select a live job.
+// Cleanup is confined to the per-conversation job-log directory.
+func pruneMCPJobLogs(root string, retention time.Duration) {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-retention)
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || info.ModTime().After(cutoff) {
+			continue
+		}
+		path := filepath.Join(root, entry.Name())
+		if err := os.RemoveAll(path); err != nil {
+			log.Printf("warning: prune MCP job logs %s: %v", path, err)
+		}
 	}
 }
 
