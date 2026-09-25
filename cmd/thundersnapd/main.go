@@ -260,10 +260,13 @@ type vmxSessionManager struct {
 
 // managedVMXSession represents an outer VM that hosts containers.
 type managedVMXSession struct {
+	key           string
 	session       *thundersnap.VMSession
 	vsockPath     string
 	refCount      int
 	done          chan struct{}
+	stopping      bool
+	stopped       chan struct{}
 	panicked      <-chan struct{}
 	vmRootFS      string // the outer VM's minimal rootfs (fs-dir/<user>/.vmx-<isolation>/)
 	tailscaleUser string
@@ -281,24 +284,39 @@ var vmxSessions = &vmxSessionManager{
 func (m *vmxSessionManager) getOrCreateVMX(tailscaleUser, isolationName, userFsDir, initPrefix, vmDir string, controlHandler http.Handler) (*managedVMXSession, error) {
 	key := tailscaleUser + "/" + isolationName
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	for {
+		m.mu.Lock()
 
-	// Check if session already exists
-	if ms, ok := m.sessions[key]; ok {
-		// Make sure it's still running
-		select {
-		case <-ms.done:
-			// VM has exited, remove it and create a new one
-			delete(m.sessions, key)
-		default:
-			// VM is still running, increment ref count and update handler
-			ms.refCount++
-			ms.session.SetControlHandler(controlHandler)
-			log.Printf("VMX session %s: reusing existing session (refCount=%d)", key, ms.refCount)
-			return ms, nil
+		// A last-release owns shutdown until Close completes. Wait without
+		// holding the manager lock, then retry; this prevents overlapping VMs
+		// (and socket binds) for the same key while allowing other keys through.
+		if ms, ok := m.sessions[key]; ok {
+			if ms.stopping {
+				stopped := ms.stopped
+				m.mu.Unlock()
+				<-stopped
+				continue
+			}
+			select {
+			case <-ms.done:
+				// The monitor can race this lookup. Remove only this instance;
+				// never evict a replacement installed for the same key.
+				if m.sessions[key] == ms {
+					delete(m.sessions, key)
+				}
+			default:
+				ms.refCount++
+				refCount := ms.refCount
+				ms.session.SetControlHandler(controlHandler)
+				m.mu.Unlock()
+				log.Printf("VMX session %s: reusing existing session (refCount=%d)", key, refCount)
+				return ms, nil
+			}
 		}
+
+		break
 	}
+	defer m.mu.Unlock()
 
 	// Create new VMX session
 	// The virtiofs root is fs-dir/<user>/, so:
@@ -332,6 +350,7 @@ func (m *vmxSessionManager) getOrCreateVMX(tailscaleUser, isolationName, userFsD
 	}
 
 	ms := &managedVMXSession{
+		key:           key,
 		session:       session,
 		vsockPath:     session.VshSocketPath(),
 		refCount:      1,
@@ -347,35 +366,54 @@ func (m *vmxSessionManager) getOrCreateVMX(tailscaleUser, isolationName, userFsD
 		<-session.Done()
 		close(ms.done)
 		m.mu.Lock()
-		delete(m.sessions, key)
+		removed := false
+		if m.sessions[key] == ms && !ms.stopping {
+			delete(m.sessions, key)
+			removed = true
+		}
 		m.mu.Unlock()
-		log.Printf("VMX session %s: VM exited, removed from manager", key)
+		if removed {
+			log.Printf("VMX session %s: VM exited, removed from manager", key)
+		}
 	}()
 
 	m.sessions[key] = ms
 	return ms, nil
 }
 
-// releaseVMX decrements the reference count and shuts down the VM if it reaches zero.
-func (m *vmxSessionManager) releaseVMX(tailscaleUser, isolationName string) {
-	key := tailscaleUser + "/" + isolationName
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	ms, ok := m.sessions[key]
-	if !ok {
+// releaseVMX releases the exact instance acquired by getOrCreateVMX. Looking
+// it up again by key is unsafe: the VM may have exited and been replaced while
+// this caller was using the old instance.
+func (m *vmxSessionManager) releaseVMX(ms *managedVMXSession) {
+	if ms == nil {
 		return
 	}
 
-	ms.refCount--
-	log.Printf("VMX session %s: released (refCount=%d)", key, ms.refCount)
-
+	m.mu.Lock()
 	if ms.refCount <= 0 {
-		log.Printf("VMX session %s: no more clients, shutting down VM", key)
-		ms.session.Close()
-		delete(m.sessions, key)
+		m.mu.Unlock()
+		return
 	}
+	ms.refCount--
+	log.Printf("VMX session %s: released (refCount=%d)", ms.key, ms.refCount)
+	if ms.refCount != 0 || ms.stopping || m.sessions[ms.key] != ms {
+		m.mu.Unlock()
+		return
+	}
+
+	ms.stopping = true
+	ms.stopped = make(chan struct{})
+	m.mu.Unlock()
+
+	log.Printf("VMX session %s: no more clients, shutting down VM", ms.key)
+	ms.session.Close()
+
+	m.mu.Lock()
+	if m.sessions[ms.key] == ms {
+		delete(m.sessions, ms.key)
+	}
+	close(ms.stopped)
+	m.mu.Unlock()
 }
 
 // maxUnixSocketPath is the maximum length for a Unix socket path. Linux uses
@@ -1972,9 +2010,9 @@ func startControlServer(sockPath, rootFS string) (*controlServer, error) {
 	// Remove existing socket file if it exists
 	os.Remove(sockPath)
 
-	// Bind using a relative path to avoid socket path length limits.
-	// Unix socket paths are limited to ~108 characters; deep test paths can exceed this.
-	// By chdir'ing to the socket's parent directory first, we use a short relative name.
+	// Bind through a directory fd to avoid Unix socket path length limits
+	// without changing the process-wide working directory. A relative chdir
+	// here races with every other session using relative paths.
 	sockName := filepath.Base(sockPath) // e.g., "thunder.sock"
 	sockDir := filepath.Dir(sockPath)   // e.g., rootFS/id
 
@@ -1987,15 +2025,13 @@ func startControlServer(sockPath, rootFS string) (*controlServer, error) {
 	}
 	configureIDDir(sockDir)
 
-	cwd, err := os.Getwd()
+	dir, err := os.Open(sockDir)
 	if err != nil {
-		return nil, fmt.Errorf("get cwd: %w", err)
+		return nil, fmt.Errorf("open socket dir %s: %w", sockDir, err)
 	}
-	if err := os.Chdir(sockDir); err != nil {
-		return nil, fmt.Errorf("chdir to socket dir %s: %w", sockDir, err)
-	}
-	ln, listenErr := net.Listen("unix", sockName)
-	os.Chdir(cwd) // restore cwd regardless of error
+	fdSockPath := fmt.Sprintf("/proc/self/fd/%d/%s", dir.Fd(), sockName)
+	ln, listenErr := net.Listen("unix", fdSockPath)
+	dir.Close()
 	if listenErr != nil {
 		return nil, fmt.Errorf("listen on control socket %s: %w", sockPath, listenErr)
 	}

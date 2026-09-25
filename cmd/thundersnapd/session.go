@@ -334,7 +334,7 @@ func runVMXSession(s ssh.Session, namespace, isolationName, frameName, targetUse
 	if err != nil {
 		return fmt.Errorf("start VMX: %w", err)
 	}
-	defer vmxSessions.releaseVMX(namespace, safeIsolationName)
+	defer vmxSessions.releaseVMX(ms)
 
 	// Connect to vshd in the VM
 	conn, err := connectToVshd(ms.vsockPath, ms.panicked)
@@ -376,7 +376,7 @@ func runVMXOuterShell(s ssh.Session, namespace, isolationName, targetUser string
 	if err != nil {
 		return fmt.Errorf("start VMX: %w", err)
 	}
-	defer vmxSessions.releaseVMX(namespace, safeIsolationName)
+	defer vmxSessions.releaseVMX(ms)
 
 	// Connect to vshd in the VM
 	conn, err := connectToVshd(ms.vsockPath, ms.panicked)

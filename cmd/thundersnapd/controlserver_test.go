@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 )
 
@@ -116,6 +117,52 @@ func TestControlServerManagerRefCounting(t *testing.T) {
 
 // TestControlServerManagerMultipleRootFS tests that different rootFS paths
 // get independent control servers.
+func TestControlServerCreationDoesNotChangeWorkingDirectory(t *testing.T) {
+	tmpDir := t.TempDir()
+	manager := &controlServerManager{servers: make(map[string]*managedControlServer)}
+	rootFSes := []string{
+		filepath.Join(tmpDir, "fs", "user", "frame-a"),
+		filepath.Join(tmpDir, "fs", "user", "frame-b"),
+	}
+	for _, rootFS := range rootFSes {
+		if err := os.MkdirAll(filepath.Join(rootFS, "id"), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, len(rootFSes))
+	for _, rootFS := range rootFSes {
+		wg.Add(1)
+		go func(rootFS string) {
+			defer wg.Done()
+			_, err := manager.getOrCreateControlServer(rootFS)
+			errs <- err
+		}(rootFS)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Errorf("create control server: %v", err)
+		}
+	}
+	got, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != cwd {
+		t.Fatalf("working directory changed during concurrent startup: got %q, want %q", got, cwd)
+	}
+	for _, rootFS := range rootFSes {
+		manager.releaseControlServer(rootFS)
+	}
+}
+
 func TestControlServerManagerMultipleRootFS(t *testing.T) {
 	tmpDir := t.TempDir()
 
