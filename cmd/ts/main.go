@@ -2555,11 +2555,14 @@ func runVsockSession(frameUUID, user string, cmdArgs []string) (int, error) {
 		}
 	}()
 
-	// Host -> guest: send stdin as FrameStdin.
-	// Skip stdin forwarding when running a command (-c) since there's no
-	// interactive input expected and stdin may not close properly in some
-	// environments (e.g., SSH exec sessions).
-	if len(cmdArgs) == 0 {
+	// Host -> guest: send stdin as FrameStdin. Non-interactive commands do
+	// not forward host input, but must still send an empty frame to close the
+	// remote child's stdin (otherwise stdin-reading commands hang forever).
+	if len(cmdArgs) > 0 {
+		if err := writeFrame(vshdproto.FrameStdin, nil); err != nil {
+			return 1, fmt.Errorf("send stdin EOF: %w", err)
+		}
+	} else {
 		go func() {
 			buf := make([]byte, 32*1024)
 			for {

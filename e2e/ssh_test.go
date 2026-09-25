@@ -678,6 +678,35 @@ func installBusyboxAppletsInFrame(t *testing.T, d *daemonInstance, refName strin
 	t.Logf("Installed busybox applets %v in frame %s (1 upload + 1 exec)", applets, refName)
 }
 
+func TestParseSnapProgressComponentCounts(t *testing.T) {
+	for _, tc := range []struct {
+		line string
+		want int
+	}{
+		{"root 0+5 0.001G", 1},
+		{"root 0+5 0.001G home 0+3 0.000G", 2},
+		{"root 0+5 0.001G home 0+3 0.000G work 0+2 0.000G", 3},
+	} {
+		root, home, work, err := parseSnapProgress(tc.line)
+		if err != nil {
+			t.Errorf("parse %q: %v", tc.line, err)
+			continue
+		}
+		got := 0
+		for _, stat := range []snapProgressStats{root, home, work} {
+			if stat.name != "" {
+				got++
+			}
+		}
+		if got != tc.want {
+			t.Errorf("parse %q found %d components, want %d", tc.line, got, tc.want)
+		}
+	}
+	if _, _, _, err := parseSnapProgress("not progress"); err == nil {
+		t.Fatal("expected malformed progress line to fail")
+	}
+}
+
 // installBusyboxAppletInFrame installs a single busybox applet (see
 // installBusyboxAppletsInFrame). Kept as a thin wrapper for the many
 // single-applet call sites.
@@ -696,7 +725,8 @@ type snapProgressStats struct {
 
 // parseSnapProgress parses the final progress line from ts snap stderr.
 // Format: "root 0+5 0.001G                home 0+3 0.000G           work 0+2 0.000G"
-// Returns stats for root, home, work in that order.
+// Returns stats for root, home, work in that order. Root-only frames may emit
+// just one component; absent components remain zero-valued.
 func parseSnapProgress(stderr string) (root, home, work snapProgressStats, err error) {
 	// Find the last non-empty line (the final progress line)
 	lines := strings.Split(stderr, "\n")
@@ -715,8 +745,8 @@ func parseSnapProgress(stderr string) (root, home, work snapProgressStats, err e
 	// E.g. "root 0+5 0.001G"
 	re := regexp.MustCompile(`(\w+)\s+(\d+)\+(\d+)\s+([\d.]+G)`)
 	matches := re.FindAllStringSubmatch(lastLine, -1)
-	if len(matches) < 3 {
-		return root, home, work, fmt.Errorf("expected 3 components in progress line, got %d: %q", len(matches), lastLine)
+	if len(matches) < 1 || len(matches) > 3 {
+		return root, home, work, fmt.Errorf("expected 1-3 components in progress line, got %d: %q", len(matches), lastLine)
 	}
 
 	parseOne := func(m []string) snapProgressStats {

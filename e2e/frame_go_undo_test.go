@@ -378,8 +378,15 @@ func testTsGoWithCommand(t *testing.T, d *daemonInstance) {
 
 	createFrameViaDaemon(t, d, "gocmdtest")
 
+	// Non-interactive commands must receive stdin EOF, rather than keeping a
+	// pipe open forever when the child attempts to read.
+	output, exitCode, err := sshExec(t, d, "root@gocmdtest", `ts go nil:nil:nil -c 'if read x; then echo UNEXPECTED_STDIN; else echo STDIN_EOF; fi'`)
+	if err != nil || exitCode != 0 || !strings.Contains(output, "STDIN_EOF") {
+		t.Fatalf("ts go -c stdin EOF probe: err=%v exit=%d output=%q", err, exitCode, output)
+	}
+
 	// Test: ts go nil:nil:nil -c 'echo hello' - simplest case, empty frame
-	output, exitCode, err := sshExec(t, d, "root@gocmdtest", `ts go nil:nil:nil -c 'echo hello'`)
+	output, exitCode, err = sshExec(t, d, "root@gocmdtest", `ts go nil:nil:nil -c 'echo hello'`)
 	if err != nil {
 		t.Fatalf("ts go nil:nil:nil -c 'echo hello' failed: %v", err)
 	}
