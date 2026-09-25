@@ -27,7 +27,7 @@ A transport is not a session, and a session is not the lifetime of its VM.
    stable short path without changing the daemon's cwd. Cover concurrent
    control-server creation in different frames and failure paths.
 
-3. **Harden VM vsock handler replacement and connection shutdown**
+3. [DONE] **Harden VM vsock handler replacement and connection shutdown**
    (`thundersnap/vm.go`). `SetControlHandler` writes `controlHandler` on VMX
    reuse while `handleVsockConnection` reads it without synchronization. Use an
    immutable shared handler or an atomic/locked replacement. Track in-flight

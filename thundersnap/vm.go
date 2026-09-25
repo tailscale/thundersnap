@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/creack/pty"
@@ -61,15 +62,27 @@ type VMSession struct {
 	vsockListener  net.Listener // listener for control vsock connections (guest-to-host)
 	done           chan struct{}
 	panicked       chan struct{} // closed when guest kernel panic is detected
-	controlHandler http.Handler
+	controlHandler atomic.Pointer[controlHandlerHolder]
 	lifecycleW     []*os.File
 	closeOnce      sync.Once
+	vsockMu        sync.Mutex
+	vsockClosing   bool
+	vsockConns     map[net.Conn]struct{}
+	vsockWG        sync.WaitGroup
 }
 
-// SetControlHandler updates the HTTP handler used for vsock control connections.
-// This allows updating the handler for a running VM session.
+type controlHandlerHolder struct {
+	handler http.Handler
+}
+
+// SetControlHandler atomically updates the HTTP handler used for vsock control
+// connections. Handler values themselves must be safe for concurrent serving.
 func (s *VMSession) SetControlHandler(h http.Handler) {
-	s.controlHandler = h
+	if h == nil {
+		s.controlHandler.Store(nil)
+		return
+	}
+	s.controlHandler.Store(&controlHandlerHolder{handler: h})
 }
 
 // waitForSocket polls for the named unix socket to appear, up to attempts
@@ -322,16 +335,16 @@ func StartVM(cfg VMConfig) (*VMSession, error) {
 	}
 
 	session := &VMSession{
-		virtiofsdCmd:   virtiofsdCmd,
-		passtCmd:       passtCmd,
-		chvCmd:         chvCmd,
-		virtiofsSock:   virtiofsSock,
-		vsockSock:      vsockSock,
-		done:           make(chan struct{}),
-		panicked:       make(chan struct{}),
-		controlHandler: cfg.ControlHandler,
-		lifecycleW:     []*os.File{virtiofsdLifecycle, passtLifecycle, chvLifecycle},
+		virtiofsdCmd: virtiofsdCmd,
+		passtCmd:     passtCmd,
+		chvCmd:       chvCmd,
+		virtiofsSock: virtiofsSock,
+		vsockSock:    vsockSock,
+		done:         make(chan struct{}),
+		panicked:     make(chan struct{}),
+		lifecycleW:   []*os.File{virtiofsdLifecycle, passtLifecycle, chvLifecycle},
 	}
+	session.SetControlHandler(cfg.ControlHandler)
 
 	// Run cloud-hypervisor in headless mode with a PTY (required for --serial tty)
 	// Console output goes to our log system via a goroutine
@@ -466,13 +479,22 @@ func (s *VMSession) Close() error {
 
 func (s *VMSession) kill() {
 	s.closeOnce.Do(func() {
+		s.vsockMu.Lock()
+		s.vsockClosing = true
 		if s.vsockListener != nil {
-			s.vsockListener.Close()
+			_ = s.vsockListener.Close()
 		}
+		for conn := range s.vsockConns {
+			_ = conn.Close()
+		}
+		s.vsockMu.Unlock()
 		for _, f := range s.lifecycleW {
 			_ = f.Close()
 		}
 	})
+	// vsockClosing prevents the accept loop from adding more work after this
+	// wait begins. Drain handlers so Close never returns while they use VM state.
+	s.vsockWG.Wait()
 }
 
 // serveVsock accepts connections on the vsock listener and serves the control protocol.
@@ -483,7 +505,27 @@ func (s *VMSession) serveVsock() {
 			// Listener was closed
 			return
 		}
-		go s.handleVsockConnection(conn)
+		s.vsockMu.Lock()
+		if s.vsockClosing {
+			s.vsockMu.Unlock()
+			conn.Close()
+			return
+		}
+		if s.vsockConns == nil {
+			s.vsockConns = make(map[net.Conn]struct{})
+		}
+		s.vsockConns[conn] = struct{}{}
+		s.vsockWG.Add(1)
+		s.vsockMu.Unlock()
+		go func() {
+			defer s.vsockWG.Done()
+			defer func() {
+				s.vsockMu.Lock()
+				delete(s.vsockConns, conn)
+				s.vsockMu.Unlock()
+			}()
+			s.handleVsockConnection(conn)
+		}()
 	}
 }
 
@@ -512,7 +554,12 @@ func (s *VMSession) handleVsockConnection(conn net.Conn) {
 
 	log.Printf("vsock: handling request %s %s", req.Method, req.URL.Path)
 
-	s.controlHandler.ServeHTTP(rw, req)
+	h := s.controlHandler.Load()
+	if h == nil || h.handler == nil {
+		http.Error(rw, "control handler unavailable", http.StatusServiceUnavailable)
+	} else {
+		h.handler.ServeHTTP(rw, req)
+	}
 
 	if err := rw.finish(); err != nil {
 		log.Printf("vsock: failed to write response: %v", err)
