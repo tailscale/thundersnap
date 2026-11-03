@@ -148,6 +148,13 @@ func (h *Handler) Filecmd(r *sftp.Request) error {
 				return err
 			}
 		}
+		if r.AttrFlags().Acmodtime {
+			atime := time.Unix(int64(r.Attributes().Atime), 0)
+			mtime := time.Unix(int64(r.Attributes().Mtime), 0)
+			if err := os.Chtimes(hostPath, atime, mtime); err != nil {
+				return err
+			}
+		}
 		return nil
 
 	case "Rename":

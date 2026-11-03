@@ -318,16 +318,13 @@ func runVMXSession(s ssh.Session, namespace, isolationName, frameName, targetUse
 	if err != nil {
 		return err
 	}
+	// Prepare the frame's container rootfs, then hand off to the shared VMX
+	// session (which prepares its own outer rootfs at VM-open time).
 	if err := prepareContainerRootFS(frameRootFS, ""); err != nil {
 		return fmt.Errorf("prepare frame rootfs: %w", err)
 	}
 
-	// Prepare the outer VM's minimal rootfs
 	initPrefix := ".vmx-" + safeIsolationName
-	vmxRootFS := filepath.Join(namespaceFsDir, initPrefix)
-	if err := prepareVMXRootFS(vmxRootFS); err != nil {
-		return fmt.Errorf("prepare VMX rootfs: %w", err)
-	}
 
 	// Create control handler for this frame
 	controlMux := makeVMXControlHandler(frameRootFS)
@@ -337,7 +334,7 @@ func runVMXSession(s ssh.Session, namespace, isolationName, frameName, targetUse
 	if err != nil {
 		return fmt.Errorf("start VMX: %w", err)
 	}
-	defer vmxSessions.releaseVMX(namespace, safeIsolationName)
+	defer vmxSessions.releaseVMX(ms)
 
 	// Connect to vshd in the VM
 	conn, err := connectToVshd(ms.vsockPath, ms.panicked)
@@ -365,12 +362,11 @@ func runVMXOuterShell(s ssh.Session, namespace, isolationName, targetUser string
 	// it verbatim to preserve the canonical frame path.
 	namespaceFsDir := filepath.Join(*flagFsDir, namespace)
 
-	// Prepare the outer VM's minimal rootfs
+	// Prepare the outer VM's minimal rootfs path; the actual rootfs prep is
+	// done at VM-open time inside getOrCreateVMX (under the session manager
+	// lock, once per VM lifetime).
 	initPrefix := ".vmx-" + safeIsolationName
 	vmxRootFS := filepath.Join(namespaceFsDir, initPrefix)
-	if err := prepareVMXRootFS(vmxRootFS); err != nil {
-		return fmt.Errorf("prepare VMX rootfs: %w", err)
-	}
 
 	// Create control handler (for outer shell, use the vmx rootfs)
 	controlMux := makeVMXControlHandler(vmxRootFS)
@@ -380,7 +376,7 @@ func runVMXOuterShell(s ssh.Session, namespace, isolationName, targetUser string
 	if err != nil {
 		return fmt.Errorf("start VMX: %w", err)
 	}
-	defer vmxSessions.releaseVMX(namespace, safeIsolationName)
+	defer vmxSessions.releaseVMX(ms)
 
 	// Connect to vshd in the VM
 	conn, err := connectToVshd(ms.vsockPath, ms.panicked)

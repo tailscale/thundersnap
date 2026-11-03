@@ -11,17 +11,12 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` done · `[!]` blocked
 
 ## Phase 0 — Prerequisites & plumbing
 
-- [~] **Add MCP SDK dependency.** Add `github.com/modelcontextprotocol/go-sdk/mcp`
+- [x] **Add MCP SDK dependency.** Add `github.com/modelcontextprotocol/go-sdk/mcp`
   to `go.mod` (aperture pins v1.5.0; match or newer). `make test` must stay green.
   DONE: `go get ...@v1.5.0` + `go mod tidy`; `make binaries` builds.
-- [~] **Refactor `runTestMode` to serve the HTTP mux.** Today it starts only
-  SSH on a local TCP port; the entire port-7575 HTTP mux (mesh, `/bupdate/`,
-  metrics, and now MCP) is never instantiated in tests. Fix this pre-existing
-  coverage gap: build the same `httpMux` and serve it on a local port in test
-  mode. This is a prerequisite for every MCP e2e test and independently gives
-  the existing-but-untested HTTP handlers coverage.
-  IN PROGRESS: `mountMCP(mux)` helper added in `mcp.go`; wiring into both
-  production `httpMux` and a test-mode mux next.
+- [x] **Refactor `runTestMode` to serve the HTTP mux.** Test mode serves
+  `buildTestHTTPMux()` on `--test-http-listen`, including metrics, bupdate,
+  mesh, and MCP. Covered by the MCP HTTP mux e2e test.
 - [~] **Confirm `make test` green** before starting Phase 1; record a baseline.
   NOTE: `tsm.TestIncrementalDifferentSourceDirs` is a pre-existing test-
   isolation flake (passes in isolation, fails under full `make test`); unrelated
@@ -147,12 +142,12 @@ Status legend: `[ ]` pending · `[~]` in progress · `[x]` done · `[!]` blocked
   reconnecting after drops. Flag absent → serve passively only.
   DEFERRED: not needed for direct-tailnet e2e (T1–T8 don't use it). Flag +
   loop land when the aperture-side `accept_registrations` work happens.
-- [ ] **Capability policy: TODO, none in v1.** Leave a `// TODO: apply
+- [x] **Capability policy: TODO, none in v1.** Leave a `// TODO: apply
   policy.jsonc / ResolveCap` comment at the authz seam. v1: every
   authenticated peer gets full tool access, scoped only by the identity
   model (you drive your own frames).
-  DONE (the comment): `// TODO: apply policy.jsonc / ResolveCap` on
-  `mcpAuthMiddleware`. Actual enforcement is Phase 5.
+  The comment is present on `mcpAuthMiddleware`; enforcement remains tracked
+  separately in Phase 5.
 
 ## Phase 4 — e2e tests (`e2e/`, build tag `e2e`, never skip)
 

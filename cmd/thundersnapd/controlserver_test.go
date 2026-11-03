@@ -7,7 +7,9 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
+	"time"
 )
 
 // TestControlServerManagerRefCounting tests that controlServerManager correctly
@@ -16,6 +18,87 @@ import (
 //
 // This tests the fix for the bug where one SSH session exiting would delete
 // thunder.sock, breaking other concurrent sessions to the same container.
+func TestResolveEnterFramePathValidatesNamespaceAndExistence(t *testing.T) {
+	namespace := t.TempDir()
+	frameID := "01234567-89ab-cdef-0123-456789abcdef"
+	framePath := filepath.Join(namespace, frameID)
+	if err := os.Mkdir(framePath, 0755); err != nil {
+		t.Fatal(err)
+	}
+	controlRoot := filepath.Join(namespace, "control-frame")
+
+	got, err := resolveEnterFramePath(controlRoot, frameID)
+	if err != nil {
+		t.Fatalf("resolve valid frame: %v", err)
+	}
+	if got != framePath {
+		t.Fatalf("resolved path = %q, want %q", got, framePath)
+	}
+
+	for _, invalid := range []string{"../outside", "/etc", "frame/../outside", "not-a-uuid"} {
+		if got, err := resolveEnterFramePath(controlRoot, invalid); err == nil {
+			t.Errorf("resolve invalid frame ID %q unexpectedly succeeded with %q", invalid, got)
+		}
+	}
+	missing := "01234567-89ab-cdef-0123-456789abcdee"
+	if got, err := resolveEnterFramePath(controlRoot, missing); err == nil {
+		t.Errorf("resolve missing frame unexpectedly succeeded with %q", got)
+	}
+	if got, err := resolveEnterFramePath("", frameID); err == nil {
+		t.Errorf("resolve without caller namespace unexpectedly succeeded with %q", got)
+	}
+}
+
+func TestControlServerManagerDeleteReservationRequiresNoSessions(t *testing.T) {
+	rootFS := filepath.Join(t.TempDir(), "frame")
+	if err := os.MkdirAll(filepath.Join(rootFS, "id"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	manager := &controlServerManager{servers: make(map[string]*managedControlServer)}
+	if _, err := manager.getOrCreateControlServer(rootFS); err != nil {
+		t.Fatal(err)
+	}
+	reserved, sessions := manager.beginDeleteFrame(rootFS)
+	if reserved || sessions != 1 {
+		t.Fatalf("delete reservation with active session = (%v, %d), want (false, 1)", reserved, sessions)
+	}
+	manager.releaseControlServer(rootFS)
+}
+
+func TestControlServerManagerDeleteReservationBlocksAcquisition(t *testing.T) {
+	rootFS := filepath.Join(t.TempDir(), "frame")
+	if err := os.MkdirAll(filepath.Join(rootFS, "id"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	manager := &controlServerManager{servers: make(map[string]*managedControlServer)}
+	reserved, sessions := manager.beginDeleteFrame(rootFS)
+	if !reserved || sessions != 0 {
+		t.Fatalf("beginDeleteFrame = (%v, %d), want (true, 0)", reserved, sessions)
+	}
+
+	acquired := make(chan error, 1)
+	go func() {
+		_, err := manager.getOrCreateControlServer(rootFS)
+		acquired <- err
+	}()
+	select {
+	case err := <-acquired:
+		t.Fatalf("acquisition passed deletion reservation early: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	manager.endDeleteFrame(rootFS)
+	select {
+	case err := <-acquired:
+		if err != nil {
+			t.Fatalf("acquisition after aborted deletion: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("acquisition remained blocked after deletion reservation released")
+	}
+	manager.releaseControlServer(rootFS)
+}
+
 func TestControlServerManagerRefCounting(t *testing.T) {
 	tmpDir := t.TempDir()
 
@@ -116,6 +199,52 @@ func TestControlServerManagerRefCounting(t *testing.T) {
 
 // TestControlServerManagerMultipleRootFS tests that different rootFS paths
 // get independent control servers.
+func TestControlServerCreationDoesNotChangeWorkingDirectory(t *testing.T) {
+	tmpDir := t.TempDir()
+	manager := &controlServerManager{servers: make(map[string]*managedControlServer)}
+	rootFSes := []string{
+		filepath.Join(tmpDir, "fs", "user", "frame-a"),
+		filepath.Join(tmpDir, "fs", "user", "frame-b"),
+	}
+	for _, rootFS := range rootFSes {
+		if err := os.MkdirAll(filepath.Join(rootFS, "id"), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, len(rootFSes))
+	for _, rootFS := range rootFSes {
+		wg.Add(1)
+		go func(rootFS string) {
+			defer wg.Done()
+			_, err := manager.getOrCreateControlServer(rootFS)
+			errs <- err
+		}(rootFS)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Errorf("create control server: %v", err)
+		}
+	}
+	got, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != cwd {
+		t.Fatalf("working directory changed during concurrent startup: got %q, want %q", got, cwd)
+	}
+	for _, rootFS := range rootFSes {
+		manager.releaseControlServer(rootFS)
+	}
+}
+
 func TestControlServerManagerMultipleRootFS(t *testing.T) {
 	tmpDir := t.TempDir()
 

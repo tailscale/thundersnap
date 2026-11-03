@@ -10,9 +10,56 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestListSnapsSkipsCorruptMetadata(t *testing.T) {
+	snapsDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(snapsDir, "corrupt.tsm"), []byte("not a TSM file"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	old := flagSnapsDir
+	flagSnapsDir = &snapsDir
+	t.Cleanup(func() { flagSnapsDir = old })
+
+	req := httptest.NewRequest(http.MethodGet, "/list-snaps", nil)
+	rw := httptest.NewRecorder()
+	handleListSnaps(rw, req)
+	if rw.Code != http.StatusOK {
+		t.Fatalf("list snaps status = %d, want 200: %s", rw.Code, rw.Body.String())
+	}
+	var response ListSnapsResponse
+	if err := json.Unmarshal(rw.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if response.Status != "ok" || len(response.Snaps) != 0 {
+		t.Fatalf("corrupt entry response = %+v, want empty successful list", response)
+	}
+}
+
+func TestCleanupOrphanedSnapArtifacts(t *testing.T) {
+	snapsDir := t.TempDir()
+	for _, name := range []string{"job-1.tmp", "job-1.tmp.stamp", "job-1.tmp.tsm", "job-1.tmp.tsc", "keep-snapshot.tsm"} {
+		if err := os.WriteFile(filepath.Join(snapsDir, name), []byte("test"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := cleanupOrphanedSnapArtifacts(snapsDir); err != nil {
+		t.Fatalf("cleanup orphan artifacts: %v", err)
+	}
+	for _, name := range []string{"job-1.tmp", "job-1.tmp.stamp", "job-1.tmp.tsm", "job-1.tmp.tsc"} {
+		if _, err := os.Stat(filepath.Join(snapsDir, name)); !os.IsNotExist(err) {
+			t.Errorf("orphan artifact %s remains: %v", name, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(snapsDir, "keep-snapshot.tsm")); err != nil {
+		t.Errorf("finalized snapshot was removed: %v", err)
+	}
+}
 
 // TestControlResponseWriter verifies that the custom response writer
 // correctly formats HTTP responses for JSON payloads.

@@ -113,8 +113,8 @@ func testContainerConcurrentDistinctPTS(t *testing.T, d *daemonInstance) {
 	defer clientB.Close()
 	defer sessB.Close()
 
-	ttyA := ptyTTYOf(t, sessA, inA, outA)
-	ttyB := ptyTTYOf(t, sessB, inB, outB)
+	ttyA := ptyTTYOf(t, inA, outA)
+	ttyB := ptyTTYOf(t, inB, outB)
 	t.Logf("concurrent PTY ttys: A=%q B=%q", ttyA, ttyB)
 
 	if ttyA == "" || ttyB == "" {
@@ -161,31 +161,31 @@ func startPtyShellUser(t *testing.T, d *daemonInstance, user string) (*ssh.Clien
 	return client, session, &outBuf, stdin
 }
 
-// ptyTTYOf writes `tty; exit` to stdin, waits for the session to finish, and
-// returns the /dev/pts<N> line from the captured output.
-func ptyTTYOf(t *testing.T, session *ssh.Session, stdin io.WriteCloser, outBuf *safeBuffer) string {
+// ptyTTYOf queries the terminal without closing the shell. Both shells must
+// stay alive until both ttys have been read: exiting the first releases its
+// devpts number, which the second shell can then legitimately reuse.
+func ptyTTYOf(t *testing.T, stdin io.WriteCloser, outBuf *safeBuffer) string {
 	t.Helper()
-	if _, err := stdin.Write([]byte("tty; exit\n")); err != nil {
+	const marker = "PTY_QUERY_DONE"
+	if _, err := stdin.Write([]byte("tty; echo " + marker + "\n")); err != nil {
 		t.Fatalf("write tty cmd: %v", err)
 	}
-	done := make(chan error, 1)
-	go func() { done <- session.Wait() }()
-	select {
-	case <-done:
-	case <-time.After(15 * time.Second):
-		t.Fatalf("timeout waiting for tty; output=%q", outBuf.String())
-	}
-	for _, line := range strings.Split(outBuf.String(), "\n") {
-		line = strings.TrimSpace(line)
-		if i := strings.Index(line, "/dev/pts/"); i >= 0 {
-			// Interactive shells may prefix command output with "$ ". Return
-			// only the tty path, stopping before any following whitespace.
-			tty := line[i:]
-			if end := strings.IndexAny(tty, " \t\r"); end >= 0 {
-				tty = tty[:end]
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		output := outBuf.String()
+		// The PTY echoes the input command. Wait for the marker on its own
+		// line, not the echoed `echo PTY_QUERY_DONE` command.
+		if strings.Contains(output, "\n"+marker+"\r\n") || strings.Contains(output, "\n"+marker+"\n") {
+			for _, line := range strings.Split(output, "\n") {
+				line = strings.TrimSpace(line)
+				if i := strings.Index(line, "/dev/pts/"); i >= 0 {
+					return strings.Fields(line[i:])[0]
+				}
 			}
-			return tty
+			t.Fatalf("tty missing from output: %q", output)
 		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	return strings.TrimSpace(outBuf.String())
+	t.Fatalf("timeout waiting for tty; output=%q", outBuf.String())
+	return ""
 }

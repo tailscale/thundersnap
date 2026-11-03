@@ -32,6 +32,23 @@ type daemonInstance struct {
 	addr    string // listen address (e.g., "127.0.0.1:22222")
 	mu      sync.Mutex
 	stopped bool
+
+	keepersMu sync.Mutex
+	keepers   map[string]*keeper // keyed by SSH user string
+
+	connsMu sync.Mutex
+	conns   map[string]*ssh.Client // shared command connections, keyed by SSH user string
+}
+
+// keeper holds an idle SSH session whose only job is to keep a frame's live
+// container (and, for vm/ users, the outer VM) warm between one-shot commands.
+// The daemon tears a frame's container-init down the moment its last session
+// ends; a keeper is an extra `read x` session whose stdin we never feed or
+// close, so the container survives until the test tears the daemon down.
+type keeper struct {
+	client  *ssh.Client
+	session *ssh.Session
+	stdin   io.WriteCloser // never written; closing sends EOF and lets `read x` exit
 }
 
 // testUser is the identity used for all test SSH connections.
@@ -171,6 +188,8 @@ func (d *daemonInstance) waitReady(timeout time.Duration) error {
 }
 
 func (d *daemonInstance) killAbruptly() {
+	d.closeKeepers()
+	d.closeConns()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.stopped {
@@ -220,17 +239,140 @@ func sshConfig(user string) *ssh.ClientConfig {
 	}
 }
 
+// dial returns a shared SSH connection for user, dialing once per user and
+// caching it for the daemon's lifetime. Callers must NOT close the returned
+// client (closeConns does that at teardown); they open a new session/channel
+// per command instead. Reusing the transport this way eliminates the
+// TCP + SSH handshake + auth round-trips repeated by every sshExec/sshPtyRun,
+// while each command still gets its own vshd session (so the daemon's
+// per-session container refcounting is untouched).
+func (d *daemonInstance) dial(user string) (*ssh.Client, error) {
+	d.connsMu.Lock()
+	defer d.connsMu.Unlock()
+	if d.conns == nil {
+		d.conns = make(map[string]*ssh.Client)
+	}
+	if c, ok := d.conns[user]; ok {
+		return c, nil
+	}
+	c, err := ssh.Dial("tcp", d.addr, sshConfig(user))
+	if err != nil {
+		return nil, err
+	}
+	d.conns[user] = c
+	return c, nil
+}
+
+// closeConns closes every cached command connection.
+func (d *daemonInstance) closeConns() {
+	d.connsMu.Lock()
+	conns := d.conns
+	d.conns = nil
+	d.connsMu.Unlock()
+	for _, c := range conns {
+		c.Close()
+	}
+}
+
+// keepaliveUser reports whether user targets a stable named frame worth keeping
+// warm. Connections with no frame component (e.g. "root@") resolve against the
+// namespace's possibly-changing default frame, so they are excluded; everything
+// else ties a keeper to the frame named after the last '@' (or the bare name).
+func keepaliveUser(user string) bool {
+	if at := strings.LastIndexByte(user, '@'); at >= 0 {
+		return at+1 < len(user)
+	}
+	return user != ""
+}
+
+// ensureKeeper lazily opens (and caches) one keeper session per SSH user. It is
+// deliberately best-effort: on any failure the caller still dials its own
+// connection, so a keeper is purely a warm-container optimization, never a
+// correctness requirement.
+func (d *daemonInstance) ensureKeeper(user string) {
+	if !keepaliveUser(user) {
+		return
+	}
+
+	d.keepersMu.Lock()
+	defer d.keepersMu.Unlock()
+	if d.keepers == nil {
+		d.keepers = make(map[string]*keeper)
+	}
+	if _, ok := d.keepers[user]; ok {
+		return
+	}
+
+	client, err := ssh.Dial("tcp", d.addr, sshConfig(user))
+	if err != nil {
+		return
+	}
+	session, err := client.NewSession()
+	if err != nil {
+		client.Close()
+		return
+	}
+	stdin, err := session.StdinPipe()
+	if err != nil {
+		session.Close()
+		client.Close()
+		return
+	}
+	// `read x` blocks reading one line from stdin forever (we never write and
+	// never close), so the session — and the frame's container — stays alive.
+	if err := session.Start("read x"); err != nil {
+		stdin.Close()
+		session.Close()
+		client.Close()
+		return
+	}
+	d.keepers[user] = &keeper{client: client, session: session, stdin: stdin}
+}
+
+// closeKeepers closes every cached keeper session and its client. Closing stdin
+// sends EOF so the remote `read x` exits cleanly before the channel closes.
+func (d *daemonInstance) closeKeepers() {
+	d.keepersMu.Lock()
+	keepers := d.keepers
+	d.keepers = nil
+	d.keepersMu.Unlock()
+
+	for _, k := range keepers {
+		if k.stdin != nil {
+			k.stdin.Close()
+		}
+		if k.session != nil {
+			k.session.Close()
+		}
+		if k.client != nil {
+			k.client.Close()
+		}
+	}
+}
+
+// closeKeepersIfDestructive drops keepers before a command that may delete a
+// frame. A warm container pins its frame's btrfs subvolume (container-init is
+// chrooted into it), so the daemon's frame delete would otherwise fail with
+// EBUSY. Deletes are rare, so paying a one-command namespace re-create here is
+// negligible compared with the warmth keepers provide everywhere else.
+func (d *daemonInstance) closeKeepersIfDestructive(cmd string) {
+	if strings.Contains(cmd, "delete") {
+		d.closeKeepers()
+	}
+}
+
 // sshExec connects to the daemon via SSH and executes a command, returning
 // the combined stdout/stderr output and exit status.
 func sshExec(t *testing.T, d *daemonInstance, user string, cmd string) (string, int, error) {
 	t.Helper()
 
-	config := sshConfig(user)
-	client, err := ssh.Dial("tcp", d.addr, config)
+	d.closeKeepersIfDestructive(cmd)
+	d.ensureKeeper(user)
+
+	client, err := d.dial(user)
 	if err != nil {
 		return "", -1, fmt.Errorf("dial: %w", err)
 	}
-	defer client.Close()
 
 	session, err := client.NewSession()
 	if err != nil {
@@ -257,12 +399,13 @@ func sshExec(t *testing.T, d *daemonInstance, user string, cmd string) (string, 
 func sshExecSplit(t *testing.T, d *daemonInstance, user string, cmd string) (stdout, stderr string, exitCode int, err error) {
 	t.Helper()
 
-	config := sshConfig(user)
-	client, err := ssh.Dial("tcp", d.addr, config)
+	d.closeKeepersIfDestructive(cmd)
+	d.ensureKeeper(user)
+
+	client, err := d.dial(user)
 	if err != nil {
 		return "", "", -1, fmt.Errorf("dial: %w", err)
 	}
-	defer client.Close()
 
 	session, err := client.NewSession()
 	if err != nil {
@@ -333,12 +476,14 @@ func sshInteractive(t *testing.T, d *daemonInstance, user string) (*ssh.Client, 
 // in kernel write order. See TestContainerPtyWriteOrder for why that matters.
 func sshPtyRun(t *testing.T, d *daemonInstance, user, cmd string) (string, int, error) {
 	t.Helper()
-	config := sshConfig(user)
-	client, err := ssh.Dial("tcp", d.addr, config)
+
+	d.closeKeepersIfDestructive(cmd)
+	d.ensureKeeper(user)
+
+	client, err := d.dial(user)
 	if err != nil {
 		return "", -1, fmt.Errorf("dial: %w", err)
 	}
-	defer client.Close()
 	session, err := client.NewSession()
 	if err != nil {
 		return "", -1, fmt.Errorf("new session: %w", err)
@@ -406,71 +551,168 @@ func parseFrameUUID(t *testing.T, output string) string {
 	return ""
 }
 
-// installBusyboxAppletInFrame installs a busybox applet (e.g. "su", "stty")
-// into a frame's /bin directory over the daemon's own SFTP subsystem, the
-// same way a real user's scp/sftp client would. This is a workaround for
-// tests that need external commands that can't be replaced with shell
-// builtins, but it goes through the daemon rather than writing to the
-// frame's underlying btrfs subvolume directly.
+// busyboxStaticBytes reads the host busybox-static binary once per run.
+// installBusyboxAppletsInFrame uploads it to each frame once and symlinks the
+// applet names to it; reading and uploading ~2MB per applet (as the old
+// per-applet install did) added up to tens of MB of SFTP traffic across the
+// suite for no reason.
+var (
+	busyboxStaticOnce sync.Once
+	busyboxStaticData []byte
+	busyboxStaticErr  error
+)
+
+func busyboxStaticBytes() ([]byte, error) {
+	busyboxStaticOnce.Do(func() {
+		// Prefer busybox-static over busybox because nil:nil:nil frames start
+		// as empty btrfs subvolumes with no /lib64 — a dynamically-linked
+		// busybox would fail to exec inside the container with "no such file
+		// or directory" (the kernel's ELF loader can't find the interpreter
+		// /lib64/ld-linux-x86-64.so.2, not the binary itself). busybox-static
+		// has no interpreter dependency and runs anywhere.
+		//
+		// On Debian, `apt-get install busybox-static` provides /usr/bin/busybox
+		// as a static binary. The `busybox` package provides a dynamic binary
+		// which won't work in minimal containers.
+		busybox, err := exec.LookPath("busybox-static")
+		if err != nil {
+			busybox, err = exec.LookPath("busybox")
+		}
+		if err != nil {
+			busyboxStaticErr = err
+			return
+		}
+		busyboxStaticData, busyboxStaticErr = os.ReadFile(busybox)
+	})
+	return busyboxStaticData, busyboxStaticErr
+}
+
+// installBusyboxAppletsInFrame installs busybox into a frame's /bin over the
+// daemon's own SFTP subsystem (the same transport a real scp/sftp client would
+// use), then creates one relative symlink per applet name inside a single
+// container session. This is a workaround for tests that need external
+// commands that can't be replaced with shell builtins, but it goes through the
+// daemon rather than writing to the frame's underlying btrfs subvolume
+// directly.
+//
+// The binary is uploaded once per frame and the symlinks are made inside the
+// container with busybox's own `ln` (busybox dispatches on argv[0], so each
+// symlink is a full applet). Doing this in one upload + one exec instead of a
+// full SFTP round-trip per applet avoids re-uploading the whole binary and
+// rebooting the frame's container for every applet.
 //
 // NOTE: This is a transitional helper. Ideally, tests should not need to
 // install anything into frames at all. Once busybox is added to the daemon's
 // libexec and auto-copied to frames, this function should be removed.
-func installBusyboxAppletInFrame(t *testing.T, d *daemonInstance, refName, applet string) {
+func installBusyboxAppletsInFrame(t *testing.T, d *daemonInstance, refName string, applets ...string) {
 	t.Helper()
-
-	// Find busybox on the host. We prefer busybox-static over busybox because
-	// nil:nil:nil frames start as empty btrfs subvolumes with no /lib64 — a
-	// dynamically-linked busybox would fail to exec inside the container with
-	// "no such file or directory" (the kernel's ELF loader can't find the
-	// interpreter /lib64/ld-linux-x86-64.so.2, not the binary itself).
-	// busybox-static has no interpreter dependency and runs anywhere.
-	//
-	// On Debian, `apt-get install busybox-static` provides /usr/bin/busybox
-	// as a static binary. The `busybox` package provides a dynamic binary
-	// which won't work in minimal containers.
-	busybox, err := exec.LookPath("busybox-static")
-	if err != nil {
-		busybox, err = exec.LookPath("busybox")
-		if err != nil {
-			t.Fatalf("busybox required for this test (install busybox-static: %v)", err)
-		}
-	}
-	data, err := os.ReadFile(busybox)
-	if err != nil {
-		t.Fatalf("read busybox: %v", err)
+	if len(applets) == 0 {
+		return
 	}
 
-	// Connect as root and upload over SFTP, the same transport a real scp/sftp
-	// client would use.
-	conn, err := ssh.Dial("tcp", d.addr, sshConfig("root@"+refName))
+	data, err := busyboxStaticBytes()
+	if err != nil {
+		t.Fatalf("busybox required for this test (install busybox-static: %v)", err)
+	}
+
+	user := "root@" + refName
+	// NOTE: no keeper here. The upload is host-side SFTP (no container boot),
+	// and the single symlink `ln` exec below is the only container session, so
+	// there is nothing to keep warm; adding a keeper would leave the frame
+	// running and break tests that assert a frame returns to "stopped" once its
+	// sessions drain.
+
+	// Reuse the pooled command connection for both the SFTP upload and the
+	// in-container symlink exec (d.dial never hands out a client the caller
+	// should close; closeConns tears the pool down at daemon teardown).
+	conn, err := d.dial(user)
 	if err != nil {
 		t.Fatalf("sftp dial: %v", err)
 	}
-	defer conn.Close()
 
 	sc, err := sftp.NewClient(conn)
 	if err != nil {
 		t.Fatalf("sftp client: %v", err)
 	}
-	defer sc.Close()
 
-	dst := "/bin/" + applet
+	// Upload the shared busybox binary once per frame.
+	dst := "/bin/busybox"
 	f, err := sc.Create(dst)
 	if err != nil {
+		sc.Close()
 		t.Fatalf("sftp create %s: %v", dst, err)
 	}
 	if _, err := f.Write(data); err != nil {
 		f.Close()
+		sc.Close()
 		t.Fatalf("sftp write %s: %v", dst, err)
 	}
 	if err := f.Close(); err != nil {
+		sc.Close()
 		t.Fatalf("sftp close %s: %v", dst, err)
 	}
 	if err := sc.Chmod(dst, 0755); err != nil {
+		sc.Close()
 		t.Fatalf("sftp chmod %s: %v", dst, err)
 	}
-	t.Logf("Installed busybox applet %s in frame %s via SFTP", applet, refName)
+	if err := sc.Close(); err != nil {
+		t.Fatalf("sftp close client: %v", err)
+	}
+
+	// Create the applet symlinks inside the container in one shell command.
+	// Relative links must be made by busybox's ln inside the container root:
+	// the daemon's SFTP Symlink handler resolves targets to absolute host
+	// paths, which are meaningless once chrooted.
+	var outBuf, errBuf strings.Builder
+	sess, err := conn.NewSession()
+	if err != nil {
+		t.Fatalf("symlink session: %v", err)
+	}
+	sess.Stdout = &outBuf
+	sess.Stderr = &errBuf
+	cmd := fmt.Sprintf("for d in %s; do /bin/busybox ln -sf busybox /bin/$d; done", strings.Join(applets, " "))
+	if err := sess.Run(cmd); err != nil {
+		t.Fatalf("busybox applet symlink: %v (stdout=%q stderr=%q)", err, outBuf.String(), errBuf.String())
+	}
+	sess.Close()
+	t.Logf("Installed busybox applets %v in frame %s (1 upload + 1 exec)", applets, refName)
+}
+
+func TestParseSnapProgressComponentCounts(t *testing.T) {
+	for _, tc := range []struct {
+		line string
+		want int
+	}{
+		{"root 0+5 0.001G", 1},
+		{"root 0+5 0.001G home 0+3 0.000G", 2},
+		{"root 0+5 0.001G home 0+3 0.000G work 0+2 0.000G", 3},
+	} {
+		root, home, work, err := parseSnapProgress(tc.line)
+		if err != nil {
+			t.Errorf("parse %q: %v", tc.line, err)
+			continue
+		}
+		got := 0
+		for _, stat := range []snapProgressStats{root, home, work} {
+			if stat.name != "" {
+				got++
+			}
+		}
+		if got != tc.want {
+			t.Errorf("parse %q found %d components, want %d", tc.line, got, tc.want)
+		}
+	}
+	if _, _, _, err := parseSnapProgress("not progress"); err == nil {
+		t.Fatal("expected malformed progress line to fail")
+	}
+}
+
+// installBusyboxAppletInFrame installs a single busybox applet (see
+// installBusyboxAppletsInFrame). Kept as a thin wrapper for the many
+// single-applet call sites.
+func installBusyboxAppletInFrame(t *testing.T, d *daemonInstance, refName, applet string) {
+	t.Helper()
+	installBusyboxAppletsInFrame(t, d, refName, applet)
 }
 
 // snapProgressStats holds parsed stats from a single component's progress output.
@@ -483,7 +725,8 @@ type snapProgressStats struct {
 
 // parseSnapProgress parses the final progress line from ts snap stderr.
 // Format: "root 0+5 0.001G                home 0+3 0.000G           work 0+2 0.000G"
-// Returns stats for root, home, work in that order.
+// Returns stats for root, home, work in that order. Root-only frames may emit
+// just one component; absent components remain zero-valued.
 func parseSnapProgress(stderr string) (root, home, work snapProgressStats, err error) {
 	// Find the last non-empty line (the final progress line)
 	lines := strings.Split(stderr, "\n")
@@ -502,8 +745,8 @@ func parseSnapProgress(stderr string) (root, home, work snapProgressStats, err e
 	// E.g. "root 0+5 0.001G"
 	re := regexp.MustCompile(`(\w+)\s+(\d+)\+(\d+)\s+([\d.]+G)`)
 	matches := re.FindAllStringSubmatch(lastLine, -1)
-	if len(matches) < 3 {
-		return root, home, work, fmt.Errorf("expected 3 components in progress line, got %d: %q", len(matches), lastLine)
+	if len(matches) < 1 || len(matches) > 3 {
+		return root, home, work, fmt.Errorf("expected 1-3 components in progress line, got %d: %q", len(matches), lastLine)
 	}
 
 	parseOne := func(m []string) snapProgressStats {
@@ -1189,8 +1432,7 @@ func testSSHContainerPtyRawNoCRInjection(t *testing.T, d *daemonInstance) {
 	// Install busybox applets needed for this test. We need stty (to set raw mode)
 	// which is an external command - no shell builtin can do this.
 	// TODO: Once busybox is in libexec and auto-copied to frames, remove this.
-	installBusyboxAppletInFrame(t, d, "rawframe", "stty")
-	installBusyboxAppletInFrame(t, d, "rawframe", "printf")
+	installBusyboxAppletsInFrame(t, d, "rawframe", "stty", "printf")
 
 	// Open an interactive PTY session as root (root runs /bin/sh -l directly).
 	client, session, err := sshInteractive(t, d, "root@rawframe")
@@ -1349,8 +1591,7 @@ func testContainerNamespaceSetup(t *testing.T, d *daemonInstance) {
 	// with EPERM because the kernel denies user namespace creation when the
 	// process root is set via chroot() rather than pivot_root(). This is a
 	// security measure to prevent container escapes via user namespaces.
-	installBusyboxAppletInFrame(t, d, "nstest", "unshare")
-	installBusyboxAppletInFrame(t, d, "nstest", "echo")
+	installBusyboxAppletsInFrame(t, d, "nstest", "unshare", "echo")
 	output, exitCode, err = sshExec(t, d, "root@nstest", "/bin/unshare -U echo OK")
 	if err != nil {
 		t.Fatalf("sshExec failed: %v", err)

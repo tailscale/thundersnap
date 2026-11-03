@@ -73,6 +73,9 @@ var (
 	flagMesh       *bool
 	flagNfsd       *bool
 	flagNfsPort    *int
+	// flagForwardMaxConns bounds the number of simultaneous localhost-forwarded
+	// tailnet TCP connections (ports >= 1024); 0 disables the limit.
+	flagForwardMaxConns *int
 
 	// globalPolicy holds the loaded policy file for grant matching
 	globalPolicy *PolicyFile
@@ -123,6 +126,7 @@ type managedControlServer struct {
 	server   *controlServer
 	refCount int
 	stopping bool
+	deleting bool
 	stopped  chan struct{}
 }
 
@@ -133,37 +137,61 @@ var controlServers = &controlServerManager{
 // getOrCreateControlServer returns an existing control server or creates a new one.
 // The caller must call releaseControlServer when done.
 func (m *controlServerManager) getOrCreateControlServer(rootFS string) (*controlServer, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if ms, ok := m.servers[rootFS]; ok {
-		if ms.stopping {
-			stopped := ms.stopped
+	for {
+		m.mu.Lock()
+		if ms, ok := m.servers[rootFS]; ok {
+			if ms.stopping || ms.deleting {
+				stopped := ms.stopped
+				m.mu.Unlock()
+				<-stopped
+				continue
+			}
+			ms.refCount++
+			refCount := ms.refCount
+			server := ms.server
 			m.mu.Unlock()
-			<-stopped
-			return m.getOrCreateControlServer(rootFS)
+			log.Printf("Reusing control server for %s (refCount=%d)", rootFS, refCount)
+			return server, nil
 		}
-		ms.refCount++
-		log.Printf("Reusing control server for %s (refCount=%d)", rootFS, ms.refCount)
-		return ms.server, nil
-	}
 
-	// Create new control server with socket inside the /id subvolume.
-	// The /id subvolume is excluded from btrfs snapshots (see rootfs.go), so
-	// the socket doesn't affect snapshot idempotence. Use short relative name
-	// to avoid Unix socket path length limits.
-	sockPath := filepath.Join(rootFS, "id", "thunder.sock")
-	cs, err := startControlServer(sockPath, rootFS)
-	if err != nil {
-		return nil, err
-	}
+		// Reserve the key before dropping the lock so deletion and another
+		// creator cannot pass each other while the socket is being bound.
+		ms := &managedControlServer{stopping: true, stopped: make(chan struct{})}
+		m.servers[rootFS] = ms
+		m.mu.Unlock()
 
-	m.servers[rootFS] = &managedControlServer{
-		server:   cs,
-		refCount: 1,
+		if info, err := os.Stat(rootFS); err != nil {
+			m.clearPendingControlServer(rootFS, ms)
+			return nil, fmt.Errorf("stat frame root %s: %w", rootFS, err)
+		} else if !info.IsDir() {
+			m.clearPendingControlServer(rootFS, ms)
+			return nil, fmt.Errorf("frame root %s is not a directory", rootFS)
+		}
+		sockPath := filepath.Join(rootFS, "id", "thunder.sock")
+		cs, err := startControlServer(sockPath, rootFS)
+		if err != nil {
+			m.clearPendingControlServer(rootFS, ms)
+			return nil, err
+		}
+
+		m.mu.Lock()
+		ms.server = cs
+		ms.refCount = 1
+		ms.stopping = false
+		close(ms.stopped)
+		m.mu.Unlock()
+		log.Printf("Created new control server for %s", rootFS)
+		return cs, nil
 	}
-	log.Printf("Created new control server for %s", rootFS)
-	return cs, nil
+}
+
+func (m *controlServerManager) clearPendingControlServer(rootFS string, ms *managedControlServer) {
+	m.mu.Lock()
+	if m.servers[rootFS] == ms {
+		delete(m.servers, rootFS)
+	}
+	close(ms.stopped)
+	m.mu.Unlock()
 }
 
 // releaseControlServer decrements the reference count and closes the server if zero.
@@ -228,6 +256,66 @@ func (m *controlServerManager) getSessionCount(rootFS string) int {
 	return 0
 }
 
+// beginDeleteFrame atomically prevents new control/enter sessions from taking
+// a reference while deletion checks current ownership. Callers must invoke
+// endDeleteFrame if deletion is aborted; a successful deletion closes the
+// entry through releaseDeleteFrame.
+func (m *controlServerManager) beginDeleteFrame(rootFS string) (bool, int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ms, ok := m.servers[rootFS]
+	if !ok {
+		ms = &managedControlServer{}
+		m.servers[rootFS] = ms
+	}
+	if ms.stopping || ms.deleting || ms.refCount != 0 {
+		if ms.server == nil && ms.refCount == 0 && !ms.stopping && !ms.deleting {
+			delete(m.servers, rootFS)
+		}
+		return false, ms.refCount
+	}
+	ms.deleting = true
+	ms.stopped = make(chan struct{})
+	return true, ms.refCount
+}
+
+func (m *controlServerManager) endDeleteFrame(rootFS string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if ms, ok := m.servers[rootFS]; ok && ms.deleting {
+		ms.deleting = false
+		if ms.server == nil {
+			delete(m.servers, rootFS)
+		}
+		close(ms.stopped)
+	}
+}
+
+func (m *controlServerManager) releaseDeleteFrame(rootFS string) {
+	m.mu.Lock()
+	ms, ok := m.servers[rootFS]
+	if !ok || !ms.deleting {
+		m.mu.Unlock()
+		return
+	}
+	ms.stopping = true
+	stopped := ms.stopped
+	m.mu.Unlock()
+
+	if ms.server != nil {
+		if err := ms.server.Close(); err != nil {
+			log.Printf("warning: failed to close control server for deleted frame %s: %v", rootFS, err)
+		}
+	}
+
+	m.mu.Lock()
+	if m.servers[rootFS] == ms {
+		delete(m.servers, rootFS)
+	}
+	close(stopped)
+	m.mu.Unlock()
+}
+
 // countAllSessions returns the total number of active container sessions
 // across all frames.
 func (m *controlServerManager) countAllSessions() int {
@@ -257,10 +345,13 @@ type vmxSessionManager struct {
 
 // managedVMXSession represents an outer VM that hosts containers.
 type managedVMXSession struct {
+	key           string
 	session       *thundersnap.VMSession
 	vsockPath     string
 	refCount      int
 	done          chan struct{}
+	stopping      bool
+	stopped       chan struct{}
 	panicked      <-chan struct{}
 	vmRootFS      string // the outer VM's minimal rootfs (fs-dir/<user>/.vmx-<isolation>/)
 	tailscaleUser string
@@ -278,30 +369,57 @@ var vmxSessions = &vmxSessionManager{
 func (m *vmxSessionManager) getOrCreateVMX(tailscaleUser, isolationName, userFsDir, initPrefix, vmDir string, controlHandler http.Handler) (*managedVMXSession, error) {
 	key := tailscaleUser + "/" + isolationName
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	for {
+		m.mu.Lock()
 
-	// Check if session already exists
-	if ms, ok := m.sessions[key]; ok {
-		// Make sure it's still running
-		select {
-		case <-ms.done:
-			// VM has exited, remove it and create a new one
-			delete(m.sessions, key)
-		default:
-			// VM is still running, increment ref count and update handler
-			ms.refCount++
-			ms.session.SetControlHandler(controlHandler)
-			log.Printf("VMX session %s: reusing existing session (refCount=%d)", key, ms.refCount)
-			return ms, nil
+		// A last-release owns shutdown until Close completes. Wait without
+		// holding the manager lock, then retry; this prevents overlapping VMs
+		// (and socket binds) for the same key while allowing other keys through.
+		if ms, ok := m.sessions[key]; ok {
+			if ms.stopping {
+				stopped := ms.stopped
+				m.mu.Unlock()
+				<-stopped
+				continue
+			}
+			select {
+			case <-ms.done:
+				// The monitor can race this lookup. Remove only this instance;
+				// never evict a replacement installed for the same key.
+				if m.sessions[key] == ms {
+					delete(m.sessions, key)
+				}
+			default:
+				ms.refCount++
+				refCount := ms.refCount
+				ms.session.SetControlHandler(controlHandler)
+				m.mu.Unlock()
+				log.Printf("VMX session %s: reusing existing session (refCount=%d)", key, refCount)
+				return ms, nil
+			}
 		}
+
+		break
 	}
+	defer m.mu.Unlock()
 
 	// Create new VMX session
 	// The virtiofs root is fs-dir/<user>/, so:
 	// - VMX rootfs binaries are at /<initPrefix>/bin/ts, /<initPrefix>/sbin/vshd
 	// - Frame rootfs directories are at /<frame>/
 	log.Printf("VMX session %s: starting new VM (userFsDir=%s, initPrefix=%s)", key, userFsDir, initPrefix)
+
+	// Prepare the outer VM's minimal rootfs exactly once, here at VM-open
+	// time, rather than per SSH session. This runs under m.mu before StartVM,
+	// so concurrent first sessions for the same VM no longer race in
+	// prepareVMXRootFS (both previously saw the directory missing and then
+	// cp --reflink=always could not overwrite the other's copy). When the VM
+	// is reused by later sessions this block is not reached at all.
+	vmxRootFS := filepath.Join(userFsDir, initPrefix)
+	if err := prepareVMXRootFS(vmxRootFS); err != nil {
+		return nil, fmt.Errorf("prepare VMX rootfs: %w", err)
+	}
+
 	vmRuntimeDir := filepath.Join(runtimeDir, fmt.Sprintf("vm-%d", vmSerial.Add(1)))
 	session, err := thundersnap.StartVM(thundersnap.VMConfig{
 		RootFS:         userFsDir,
@@ -317,12 +435,13 @@ func (m *vmxSessionManager) getOrCreateVMX(tailscaleUser, isolationName, userFsD
 	}
 
 	ms := &managedVMXSession{
+		key:           key,
 		session:       session,
 		vsockPath:     session.VshSocketPath(),
 		refCount:      1,
 		done:          make(chan struct{}),
 		panicked:      session.Panicked(),
-		vmRootFS:      filepath.Join(userFsDir, initPrefix),
+		vmRootFS:      vmxRootFS,
 		tailscaleUser: tailscaleUser,
 		isolationName: isolationName,
 	}
@@ -332,35 +451,54 @@ func (m *vmxSessionManager) getOrCreateVMX(tailscaleUser, isolationName, userFsD
 		<-session.Done()
 		close(ms.done)
 		m.mu.Lock()
-		delete(m.sessions, key)
+		removed := false
+		if m.sessions[key] == ms && !ms.stopping {
+			delete(m.sessions, key)
+			removed = true
+		}
 		m.mu.Unlock()
-		log.Printf("VMX session %s: VM exited, removed from manager", key)
+		if removed {
+			log.Printf("VMX session %s: VM exited, removed from manager", key)
+		}
 	}()
 
 	m.sessions[key] = ms
 	return ms, nil
 }
 
-// releaseVMX decrements the reference count and shuts down the VM if it reaches zero.
-func (m *vmxSessionManager) releaseVMX(tailscaleUser, isolationName string) {
-	key := tailscaleUser + "/" + isolationName
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	ms, ok := m.sessions[key]
-	if !ok {
+// releaseVMX releases the exact instance acquired by getOrCreateVMX. Looking
+// it up again by key is unsafe: the VM may have exited and been replaced while
+// this caller was using the old instance.
+func (m *vmxSessionManager) releaseVMX(ms *managedVMXSession) {
+	if ms == nil {
 		return
 	}
 
-	ms.refCount--
-	log.Printf("VMX session %s: released (refCount=%d)", key, ms.refCount)
-
+	m.mu.Lock()
 	if ms.refCount <= 0 {
-		log.Printf("VMX session %s: no more clients, shutting down VM", key)
-		ms.session.Close()
-		delete(m.sessions, key)
+		m.mu.Unlock()
+		return
 	}
+	ms.refCount--
+	log.Printf("VMX session %s: released (refCount=%d)", ms.key, ms.refCount)
+	if ms.refCount != 0 || ms.stopping || m.sessions[ms.key] != ms {
+		m.mu.Unlock()
+		return
+	}
+
+	ms.stopping = true
+	ms.stopped = make(chan struct{})
+	m.mu.Unlock()
+
+	log.Printf("VMX session %s: no more clients, shutting down VM", ms.key)
+	ms.session.Close()
+
+	m.mu.Lock()
+	if m.sessions[ms.key] == ms {
+		delete(m.sessions, ms.key)
+	}
+	close(ms.stopped)
+	m.mu.Unlock()
 }
 
 // maxUnixSocketPath is the maximum length for a Unix socket path. Linux uses
@@ -517,11 +655,13 @@ func main() {
 	flagMesh = getopt.BoolLong("mesh", 0, "Enable mesh discovery: ping other thundersnap nodes and serve /bupdate/")
 	flagNfsd = getopt.BoolLong("nfsd", 0, "Enable NFSv4 server to export the snaps directory")
 	flagNfsPort = getopt.IntLong("nfs-port", 0, 2049, "Port for NFSv4 server")
+	flagForwardMaxConns = getopt.IntLong("forward-max-conns", 0, 1024, "Maximum simultaneous localhost-forwarded TCP connections (tailnet ports >= 1024); 0 disables the limit")
 	autorun := getopt.BoolLong("autorun", 0, "Run configured autorun commands")
 	*autorun = true
 	testListen := getopt.StringLong("test-listen", 0, "", "Test mode: listen on this local TCP address (e.g. 127.0.0.1:2222) instead of tsnet")
 	testUser := getopt.StringLong("test-user", 0, "", "Test mode: use this identity for all SSH connections (e.g. test@example.com)")
 	testHTTPListen := getopt.StringLong("test-http-listen", 0, "", "Test mode: also serve the HTTP mux (metrics, bupdate, MCP) on this local TCP address (e.g. 127.0.0.1:7575)")
+	testForwardListen := getopt.StringLong("test-forward-listen", 0, "", "Test mode: listen on this local TCP address and forward each connection to the host loopback on the same port (models the tsnet fallback forwarder)")
 	showVersion := getopt.BoolLong("version", 0, "Print version and exit")
 	getopt.Parse()
 
@@ -657,7 +797,7 @@ func main() {
 		}
 		testModeUser = *testUser
 		log.Printf("TEST MODE: listening on %s as user %q", *testListen, testModeUser)
-		runTestMode(*testListen, *testHTTPListen, *stateDir)
+		runTestMode(*testListen, *testHTTPListen, *testForwardListen, *stateDir)
 		return
 	}
 
@@ -709,6 +849,14 @@ func main() {
 	defer ln.Close()
 
 	log.Printf("SSH server listening on port 22")
+
+	// Forward any tailnet TCP flow to a port >= 1024 that is not claimed by a
+	// listener above (22, 7575, 111, NFS all use srv.Listen) to the host's
+	// loopback interface on the same port. This mirrors tsnet's netstack
+	// forwardTCP path (dial-before-accept so a refused loopback port is
+	// reflected back as a TCP RST) but is exposed here through the supported
+	// tsnet fallback-handler API.
+	srv.RegisterFallbackTCPHandler(localhostForwardHandler())
 
 	// Ensure SSH host key exists
 	hostKeyPath := filepath.Join(*stateDir, "ssh_host_ed25519_key")
@@ -866,7 +1014,7 @@ func main() {
 // runTestMode runs the daemon in test mode: listening on a local TCP port
 // instead of tsnet, using testModeUser for identity. This enables e2e tests
 // to connect via SSH without a real Tailscale network.
-func runTestMode(listenAddr, httpListenAddr, stateDir string) {
+func runTestMode(listenAddr, httpListenAddr, forwardListenAddr, stateDir string) {
 	// In test mode, use stateDir for the control socket instead of /run/thundersnap
 	// so each test daemon instance has its own socket path.
 	controlSocket = filepath.Join(stateDir, "control.sock")
@@ -885,6 +1033,22 @@ func runTestMode(listenAddr, httpListenAddr, stateDir string) {
 	defer ln.Close()
 
 	log.Printf("SSH server listening on %s (test mode)", listenAddr)
+
+	// Optionally serve a forward-listener that forwards each accepted
+	// connection to the host loopback on the same port. Because test mode has
+	// no tailnet address, the "tailnet side" is modeled by binding this
+	// listener to one loopback address (e.g. 127.0.0.2) while the backend
+	// binds plain localhost (127.0.0.1), exercising the same dialLoopback and
+	// proxyTCP code paths used by the real tsnet fallback handler.
+	if forwardListenAddr != "" {
+		forwardLn, err := net.Listen("tcp", forwardListenAddr)
+		if err != nil {
+			log.Fatalf("Failed to listen on %s: %v", forwardListenAddr, err)
+		}
+		defer forwardLn.Close()
+		go serveTestForwardListener(forwardLn)
+		log.Printf("Forward listener listening on %s (test mode)", forwardListenAddr)
+	}
 
 	// Optionally serve the HTTP mux (metrics, bupdate, MCP) on a second local
 	// port. This is what gives the previously-untested HTTP handlers — and the
@@ -1110,6 +1274,173 @@ func newSSHServer(lc *tailscale.LocalClient) *ssh.Server {
 				}
 			},
 		},
+	}
+}
+
+// tcpConnCloser abstracts independently closing a TCP connection's read and
+// write halves, mirroring tsnet's internal tcpCloser used by its netstack
+// forwardTCP. Both *net.TCPConn (the loopback backend) and *gonet.TCPConn (the
+// tailnet client) satisfy it, so a proxy can propagate TCP half-closes.
+type tcpConnCloser interface {
+	CloseRead() error
+	CloseWrite() error
+}
+
+// forwardDialTimeout bounds how long the loopback probe may block. The probe
+// runs during tsnet SYN processing (before the tailnet TCP handshake is
+// completed), so it must never block on a slow or hung localhost backend.
+const forwardDialTimeout = 5 * time.Second
+
+// forwardActiveConns counts in-flight localhost-forwarded TCP connections.
+var forwardActiveConns atomic.Int64
+
+// forwardMaxConns returns the configured connection limit, treating an unset
+// or non-positive --forward-max-conns as "unlimited" (0).
+func forwardMaxConns() int64 {
+	if flagForwardMaxConns != nil && *flagForwardMaxConns > 0 {
+		return int64(*flagForwardMaxConns)
+	}
+	return 0
+}
+
+// reserveForwardConn atomically reserves one slot, including while the backend
+// dial is in progress. This prevents simultaneous SYNs from all observing the
+// same available capacity. A successful reservation must be released exactly
+// once by the caller.
+func reserveForwardConn(max int64) bool {
+	for {
+		active := forwardActiveConns.Load()
+		if max > 0 && active >= max {
+			return false
+		}
+		if forwardActiveConns.CompareAndSwap(active, active+1) {
+			return true
+		}
+	}
+}
+
+// localhostForwardHandler returns a tsnet fallback TCP handler that forwards
+// tailnet connections destined for ports >= 1024 to the host's loopback
+// interface on the same port. Ports below 1024 are left to existing behavior;
+// ports owned by a registered tsnet listener (22, 7575, 111, NFS) never reach
+// the fallback at all.
+//
+// The loopback dial is performed here, while tsnet is still processing the
+// SYN. Returning (nil, true) makes tsnet send a TCP RST, which the client
+// observes as "connection refused" — so a loopback port with no listener is
+// faithfully reflected back to the Tailscale caller. Returning a non-nil
+// handler completes the handshake and proxies the connection.
+func localhostForwardHandler() func(src, dst netip.AddrPort) (func(net.Conn), bool) {
+	return func(src, dst netip.AddrPort) (func(net.Conn), bool) {
+		if dst.Port() < 1024 {
+			return nil, false // not our concern; preserve existing behavior
+		}
+		max := forwardMaxConns()
+		if !reserveForwardConn(max) {
+			log.Printf("localhost forward: rejecting %s -> %s: at connection limit %d", src, dst, max)
+			return nil, true // RST -> connection refused
+		}
+
+		backend, err := dialLoopback(dst.Port())
+		if err != nil {
+			forwardActiveConns.Add(-1)
+			log.Printf("localhost forward: %s -> %s: dial loopback: %v", src, dst, err)
+			return nil, true // RST -> connection refused
+		}
+
+		return func(client net.Conn) {
+			defer forwardActiveConns.Add(-1)
+			proxyTCP(client, backend)
+		}, true
+	}
+}
+
+// dialLoopback dials the host's loopback interface on port, trying the IPv4
+// loopback first and the IPv6 loopback second so a backend bound only to
+// [::1]:port is still reachable.
+func dialLoopback(port uint16) (net.Conn, error) {
+	d := net.Dialer{Timeout: forwardDialTimeout}
+	var lastErr error
+	for _, host := range []string{"127.0.0.1", "::1"} {
+		addr := net.JoinHostPort(host, strconv.Itoa(int(port)))
+		c, err := d.Dial("tcp", addr)
+		if err == nil {
+			return c, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
+// proxyTCP splices two established TCP connections in both directions with
+// half-close propagation, mirroring tsnet's netstack forwardTCP. Each half
+// closes the other side's write stream when it reaches EOF, so protocols that
+// rely on FIN (HTTP and most line-oriented protocols) terminate correctly.
+// Like tsnet, the per-half copy/close errors are ignored: connection resets
+// during teardown are expected and not interesting to log.
+func proxyTCP(client, backend net.Conn) {
+	defer client.Close()
+	defer backend.Close()
+
+	clientCloser, clientIsCloser := client.(tcpConnCloser)
+	backendCloser, backendIsCloser := backend.(tcpConnCloser)
+
+	clientClosed := make(chan struct{})
+	backendClosed := make(chan struct{})
+
+	go func() {
+		defer close(clientClosed)
+		io.Copy(backend, client)
+		if backendIsCloser {
+			backendCloser.CloseWrite()
+		}
+		if clientIsCloser {
+			clientCloser.CloseRead()
+		}
+	}()
+	go func() {
+		defer close(backendClosed)
+		io.Copy(client, backend)
+		if clientIsCloser {
+			clientCloser.CloseWrite()
+		}
+		if backendIsCloser {
+			backendCloser.CloseRead()
+		}
+	}()
+
+	<-clientClosed
+	<-backendClosed
+}
+
+// serveTestForwardListener serves the --test-forward-listen listener, used by
+// e2e tests to exercise the forwarder without a real tailnet. Each accepted
+// connection is forwarded to the host loopback on the same port, reusing the
+// production dialLoopback/proxyTCP path and honoring --forward-max-conns.
+func serveTestForwardListener(ln net.Listener) {
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			log.Printf("test forward listener: accept: %v", err)
+			return
+		}
+		go func(c net.Conn) {
+			max := forwardMaxConns()
+			if !reserveForwardConn(max) {
+				log.Printf("test forward listener: rejecting %s: at connection limit %d", c.RemoteAddr(), max)
+				c.Close()
+				return
+			}
+			defer forwardActiveConns.Add(-1)
+			port := uint16(c.LocalAddr().(*net.TCPAddr).Port)
+			backend, err := dialLoopback(port)
+			if err != nil {
+				log.Printf("test forward listener: %s -> loopback:%d: %v", c.RemoteAddr(), port, err)
+				c.Close()
+				return
+			}
+			proxyTCP(c, backend)
+		}(conn)
 	}
 }
 
@@ -1781,9 +2112,9 @@ func startControlServer(sockPath, rootFS string) (*controlServer, error) {
 	// Remove existing socket file if it exists
 	os.Remove(sockPath)
 
-	// Bind using a relative path to avoid socket path length limits.
-	// Unix socket paths are limited to ~108 characters; deep test paths can exceed this.
-	// By chdir'ing to the socket's parent directory first, we use a short relative name.
+	// Bind through a directory fd to avoid Unix socket path length limits
+	// without changing the process-wide working directory. A relative chdir
+	// here races with every other session using relative paths.
 	sockName := filepath.Base(sockPath) // e.g., "thunder.sock"
 	sockDir := filepath.Dir(sockPath)   // e.g., rootFS/id
 
@@ -1796,15 +2127,13 @@ func startControlServer(sockPath, rootFS string) (*controlServer, error) {
 	}
 	configureIDDir(sockDir)
 
-	cwd, err := os.Getwd()
+	dir, err := os.Open(sockDir)
 	if err != nil {
-		return nil, fmt.Errorf("get cwd: %w", err)
+		return nil, fmt.Errorf("open socket dir %s: %w", sockDir, err)
 	}
-	if err := os.Chdir(sockDir); err != nil {
-		return nil, fmt.Errorf("chdir to socket dir %s: %w", sockDir, err)
-	}
-	ln, listenErr := net.Listen("unix", sockName)
-	os.Chdir(cwd) // restore cwd regardless of error
+	fdSockPath := fmt.Sprintf("/proc/self/fd/%d/%s", dir.Fd(), sockName)
+	ln, listenErr := net.Listen("unix", fdSockPath)
+	dir.Close()
 	if listenErr != nil {
 		return nil, fmt.Errorf("listen on control socket %s: %w", sockPath, listenErr)
 	}
@@ -1874,6 +2203,9 @@ func (c *controlServer) serve() {
 // handleConn handles a single connection with vsock handshake then HTTP control or /enter session.
 func (c *controlServer) handleConn(conn net.Conn) {
 	defer conn.Close()
+	// Bound an incomplete handshake without imposing an absolute timeout on
+	// the long-lived /enter stream that follows it.
+	_ = conn.SetReadDeadline(time.Now().Add(30 * time.Second))
 
 	// The in-container `ts` client uses the same code path to reach two kinds of
 	// control sockets: a real cloud-hypervisor vsock (for VM/VMX frames) and this
@@ -1889,6 +2221,7 @@ func (c *controlServer) handleConn(conn net.Conn) {
 		log.Printf("control socket: handshake failed: %v", err)
 		return
 	}
+	_ = conn.SetReadDeadline(time.Time{})
 
 	switch port {
 	case thunderproto.Port: // 5223 - HTTP control
@@ -1910,6 +2243,7 @@ func (c *controlServer) handleConn(conn net.Conn) {
 // serveHTTP handles the HTTP control protocol after the CONNECT handshake.
 func (c *controlServer) serveHTTP(conn net.Conn, reader *bufio.Reader) {
 	for {
+		_ = conn.SetReadDeadline(time.Now().Add(30 * time.Second))
 		req, err := http.ReadRequest(reader)
 		if err != nil {
 			if err != io.EOF {
@@ -1917,6 +2251,11 @@ func (c *controlServer) serveHTTP(conn net.Conn, reader *bufio.Reader) {
 			}
 			return
 		}
+
+		// Bound HTTP request bodies; endpoints accept small JSON/control
+		// payloads, not arbitrary unbounded streams.
+		req.Body = http.MaxBytesReader(nil, req.Body, 1<<20)
+		_ = conn.SetReadDeadline(time.Time{})
 
 		// Create response writer
 		rw := newControlResponseWriter(conn)
@@ -1950,6 +2289,32 @@ func enterSessionEnv(rootFS, uuidStr string) []string {
 		return nil
 	}
 	return thundersnapSessionEnv(user, id)
+}
+
+// resolveEnterFramePath validates the frame identifier supplied by /enter and
+// resolves it under the namespace owning rootFS. It intentionally requires a
+// canonical UUID rather than accepting paths, aliases, or relative components.
+func resolveEnterFramePath(rootFS, frameID string) (string, error) {
+	id, err := frameid.Parse(frameID)
+	if err != nil {
+		return "", fmt.Errorf("invalid frame ID %q: %w", frameID, err)
+	}
+	if rootFS == "" {
+		return "", errors.New("control server has no root filesystem")
+	}
+	userFsDir := filepath.Dir(rootFS)
+	framePath := filepath.Join(userFsDir, id.String())
+	if filepath.Dir(framePath) != userFsDir {
+		return "", fmt.Errorf("frame ID %q resolves outside namespace", frameID)
+	}
+	info, err := os.Stat(framePath)
+	if err != nil {
+		return "", fmt.Errorf("stat frame %s: %w", framePath, err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("frame %s is not a directory", framePath)
+	}
+	return framePath, nil
 }
 
 // handleEnter handles the /enter session protocol on port 5224. It performs the
@@ -1993,7 +2358,11 @@ func (c *controlServer) handleEnter(clientConn net.Conn, clientReader *bufio.Rea
 		log.Printf("control socket: enter failed to read argc: %v", err)
 		return
 	}
-	argc, _ := strconv.Atoi(argcStr)
+	argc, err := strconv.Atoi(argcStr)
+	if err != nil || argc < 0 || argc > maxEnterArgs {
+		log.Printf("control socket: enter rejected invalid argc %q", argcStr)
+		return
+	}
 
 	var cmdArgs []string
 	for i := 0; i < argc; i++ {
@@ -2009,28 +2378,29 @@ func (c *controlServer) handleEnter(clientConn net.Conn, clientReader *bufio.Rea
 
 	// --- Full frame setup (same as runContainerSession for SSH) ---
 
-	// 1. Resolve UUID to rootFS path
-	// The target frame should be in the same user directory as c.rootFS
-	// (e.g., /home/.../fs/e2e/<targetUUID>).
-	framePath := uuid
-	if !filepath.IsAbs(uuid) && c.rootFS != "" {
-		userFsDir := filepath.Dir(c.rootFS)
-		framePath = filepath.Join(userFsDir, uuid)
-	}
-
-	// 2. Prepare container rootFS (same as SSH path)
-	if err := prepareContainerRootFS(framePath, ""); err != nil {
-		log.Printf("control socket: enter failed to prepare rootfs: %v", err)
+	// 1. Parse and resolve a canonical frame ID strictly beneath the caller's
+	// namespace. The old path accepted absolute paths and traversal strings and
+	// prepared the target before establishing any frame ownership.
+	framePath, err := resolveEnterFramePath(c.rootFS, uuid)
+	if err != nil {
+		log.Printf("control socket: enter rejected frame %q: %v", uuid, err)
 		return
 	}
 
-	// 3. Get or create control server for the target frame (same as SSH path)
+	// 2. Acquire the target control-server reference before mutating/preparing
+	// the frame. This pins its lifecycle against concurrent teardown.
 	_, err = controlServers.getOrCreateControlServer(framePath)
 	if err != nil {
 		log.Printf("control socket: enter failed to create control server: %v", err)
 		return
 	}
 	defer controlServers.releaseControlServer(framePath)
+
+	// 3. Prepare container rootFS (same as SSH path).
+	if err := prepareContainerRootFS(framePath, ""); err != nil {
+		log.Printf("control socket: enter failed to prepare rootfs: %v", err)
+		return
+	}
 
 	// 4. Dial host vshd (same as SSH path)
 	sockPath, err := hostVshd.ensure()
@@ -2083,6 +2453,11 @@ func (c *controlServer) handleEnter(clientConn net.Conn, clientReader *bufio.Rea
 }
 
 // readNullTerminatedField reads a null-terminated string from the reader.
+const (
+	maxEnterFieldBytes = 64 << 10
+	maxEnterArgs       = 4096
+)
+
 func readNullTerminatedField(r *bufio.Reader) (string, error) {
 	var buf []byte
 	for {
@@ -2092,6 +2467,9 @@ func readNullTerminatedField(r *bufio.Reader) (string, error) {
 		}
 		if b == 0 {
 			return string(buf), nil
+		}
+		if len(buf) >= maxEnterFieldBytes {
+			return "", fmt.Errorf("null-terminated field exceeds %d bytes", maxEnterFieldBytes)
 		}
 		buf = append(buf, b)
 	}
@@ -2908,6 +3286,30 @@ func (c *controlServer) handleDeleteFrame(w http.ResponseWriter, r *http.Request
 	}
 	framePath := framePathForNamespaceUUID(user, frameID)
 
+	// Serialize deletion with new target-frame sessions. The reservation is
+	// visible in the manager before checking active refs, so no enter/session
+	// can acquire the frame between the ownership check and btrfs removal.
+	deleteReserved, activeSessions := controlServers.beginDeleteFrame(framePath)
+	if !deleteReserved {
+		writeJSON(w, http.StatusConflict, DeleteFrameResponse{
+			Status: "error", Message: "frame is already stopping or being deleted",
+		})
+		return
+	}
+	deleteCommitted := false
+	defer func() {
+		if !deleteCommitted {
+			controlServers.endDeleteFrame(framePath)
+		}
+	}()
+	if activeSessions != 0 {
+		writeJSON(w, http.StatusConflict, DeleteFrameResponse{
+			Status:  "error",
+			Message: fmt.Sprintf("frame %s has %d active session(s); close them before deleting", frameID, activeSessions),
+		})
+		return
+	}
+
 	// Prevent deleting the current frame.
 	if framePath == c.rootFS {
 		writeJSON(w, http.StatusBadRequest, DeleteFrameResponse{
@@ -2935,27 +3337,24 @@ func (c *controlServer) handleDeleteFrame(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Delete nested subvolumes first (home, work, id) if they exist
-	homePath := filepath.Join(framePath, "home")
-	workPath := filepath.Join(framePath, "work")
-	idPath := filepath.Join(framePath, "id")
-
-	if isSubvolume(homePath) {
-		if err := btrfsDeleteSubvol(homePath); err != nil {
-			log.Printf("Warning: failed to delete home subvolume: %v", err)
+	// Delete nested subvolumes before the frame. Do not delete the parent if a
+	// child failed: preserve the partial tree and surface the exact failures so
+	// a retry can succeed rather than leaving an unexplained stale directory.
+	var nestedDeleteErrs []error
+	for _, path := range []string{
+		filepath.Join(framePath, "home"),
+		filepath.Join(framePath, "work"),
+		filepath.Join(framePath, "id"),
+	} {
+		if isSubvolume(path) {
+			if err := btrfsDeleteSubvol(path); err != nil {
+				nestedDeleteErrs = append(nestedDeleteErrs, fmt.Errorf("delete nested subvolume %s: %w", path, err))
+			}
 		}
 	}
-
-	if isSubvolume(workPath) {
-		if err := btrfsDeleteSubvol(workPath); err != nil {
-			log.Printf("Warning: failed to delete work subvolume: %v", err)
-		}
-	}
-
-	if isSubvolume(idPath) {
-		if err := btrfsDeleteSubvol(idPath); err != nil {
-			log.Printf("Warning: failed to delete id subvolume: %v", err)
-		}
+	if err := errors.Join(nestedDeleteErrs...); err != nil {
+		writeJSON(w, http.StatusInternalServerError, DeleteFrameResponse{Status: "error", Message: err.Error()})
+		return
 	}
 
 	// Delete the frame directory (btrfs subvolume)
@@ -2981,6 +3380,8 @@ func (c *controlServer) handleDeleteFrame(w http.ResponseWriter, r *http.Request
 		}
 	}
 
+	controlServers.releaseDeleteFrame(framePath)
+	deleteCommitted = true
 	log.Printf("Deleted frame %s (refs %v, user %s)", framePath, refNames, user)
 
 	writeJSON(w, http.StatusOK, DeleteFrameResponse{

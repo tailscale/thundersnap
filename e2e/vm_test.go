@@ -195,8 +195,8 @@ func testVMDeepWorkflow(t *testing.T, d *daemonInstance) {
 	clientB, sessB, outB, inB := startPtyShellUser(t, d, "vm/root@vmdeepa")
 	defer clientB.Close()
 	defer sessB.Close()
-	ttyA := ptyTTYOf(t, sessA, inA, outA)
-	ttyB := ptyTTYOf(t, sessB, inB, outB)
+	ttyA := ptyTTYOf(t, inA, outA)
+	ttyB := ptyTTYOf(t, inB, outB)
 	if !strings.HasPrefix(ttyA, "/dev/pts/") || !strings.HasPrefix(ttyB, "/dev/pts/") || ttyA == ttyB {
 		t.Errorf("VM concurrent PTYs: want distinct /dev/pts/N, got %q and %q", ttyA, ttyB)
 	}

@@ -8,11 +8,21 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
 )
+
+func isTmpSubtree(root, path string) bool {
+	rel, err := filepath.Rel(root, path)
+	if err != nil || rel == "." {
+		return false
+	}
+	first := strings.Split(rel, string(filepath.Separator))[0]
+	return first == "tmp"
+}
 
 // IndexerOptions configures the TSM indexer
 type IndexerOptions struct {
@@ -123,7 +133,9 @@ func (idx *Indexer) Index(rootPath, outBase string) error {
 		idx.rootDev = stat.Dev
 	}
 
-	// Collect all paths first (for sorting)
+	// Collect all paths first (for sorting). Temporary command-owned files
+	// are not snapshot content: exclude the dedicated /tmp subtree from
+	// content-addressable publication while retaining it in btrfs snapshots.
 	var allPaths []string
 	err = filepath.Walk(idx.rootPath, func(walkPath string, info os.FileInfo, walkErr error) error {
 		if walkErr != nil {
@@ -132,6 +144,10 @@ func (idx *Indexer) Index(rootPath, outBase string) error {
 				return nil
 			}
 			return walkErr
+		}
+
+		if info.IsDir() && isTmpSubtree(idx.rootPath, walkPath) {
+			return filepath.SkipDir
 		}
 
 		// Check filesystem boundary

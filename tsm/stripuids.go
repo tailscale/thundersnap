@@ -187,6 +187,14 @@ func ensureUserInGroup(rootfs string) error {
 //
 // Returns nil if /etc/sudoers.d doesn't exist (container has no sudo).
 func EnsureSudoers(rootfs string) error {
+	// Container images may ship the default user with an expired password.
+	// su - user -c then prompts for an interactive password change, hanging
+	// non-interactive `ts go -c`. Preserve the password hash/lock state but
+	// remove aging/expiry constraints for this isolated image account.
+	if err := ensureUserPasswordAging(rootfs); err != nil {
+		return fmt.Errorf("ensure user password aging: %w", err)
+	}
+
 	sudoersDir := filepath.Join(rootfs, "etc", "sudoers.d")
 	if _, err := os.Stat(sudoersDir); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -349,6 +357,51 @@ func ensureUserInShadow(rootfs string) error {
 
 	// Shadow files are mode 0640 (or 0600)
 	return atomicWriteFile(shadowPath, []byte(out.String()), 0640)
+}
+
+// ensureUserPasswordAging makes an existing image user account usable by
+// non-interactive su without changing its password hash or locked status.
+func ensureUserPasswordAging(rootfs string) error {
+	shadowPath := filepath.Join(rootfs, "etc", "shadow")
+	data, err := os.ReadFile(shadowPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	lines := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+	changed := false
+	for i, line := range lines {
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Split(line, ":")
+		if len(fields) < 2 || fields[0] != "user" {
+			continue
+		}
+		for len(fields) < 9 {
+			fields = append(fields, "")
+		}
+		// lastchg:min:max:warn:inactive:expire. Do not alter the password
+		// field (field 1), so a locked account remains locked.
+		wanted := map[int]string{2: "0", 3: "0", 4: "99999", 6: "", 7: ""}
+		for n, value := range wanted {
+			if fields[n] != value {
+				fields[n] = value
+				changed = true
+			}
+		}
+		lines[i] = strings.Join(fields, ":")
+	}
+	if !changed {
+		return nil
+	}
+	mode := os.FileMode(0640)
+	if info, err := os.Stat(shadowPath); err == nil {
+		mode = info.Mode().Perm()
+	}
+	return atomicWriteFile(shadowPath, []byte(strings.Join(lines, "\n")+"\n"), mode)
 }
 
 // atomicWriteFile writes data to path via a temp file + rename, preserving

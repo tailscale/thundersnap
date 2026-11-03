@@ -5,13 +5,82 @@ package thundersnap
 
 import (
 	"bufio"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
+
+func TestVMSessionKillDrainsVsockConnections(t *testing.T) {
+	s := &VMSession{vsockConns: make(map[net.Conn]struct{})}
+	client, server := net.Pipe()
+	s.vsockConns[server] = struct{}{}
+	s.vsockWG.Add(1)
+	handlerDone := make(chan struct{})
+	go func() {
+		defer close(handlerDone)
+		defer s.vsockWG.Done()
+		defer func() {
+			s.vsockMu.Lock()
+			delete(s.vsockConns, server)
+			s.vsockMu.Unlock()
+		}()
+		_, _ = io.Copy(io.Discard, server)
+		server.Close()
+	}()
+
+	s.kill()
+	client.Close()
+	select {
+	case <-handlerDone:
+	case <-time.After(time.Second):
+		t.Fatal("kill returned without draining the vsock handler")
+	}
+}
+
+func TestControlHandlerReplacementConcurrent(t *testing.T) {
+	s := &VMSession{}
+	var wg sync.WaitGroup
+	for i := 0; i < 32; i++ {
+		s.SetControlHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			io.WriteString(w, "ok")
+		}))
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			client, server := net.Pipe()
+			defer client.Close()
+			_ = client.SetDeadline(time.Now().Add(2 * time.Second))
+			handlerDone := make(chan struct{})
+			go func() {
+				defer close(handlerDone)
+				s.handleVsockConnection(server)
+			}()
+			if _, err := io.WriteString(client, "GET /ping HTTP/1.0\r\n\r\n"); err != nil {
+				t.Errorf("write request: %v", err)
+				server.Close()
+				return
+			}
+			if _, err := io.Copy(io.Discard, client); err != nil {
+				t.Errorf("read response: %v", err)
+			}
+			<-handlerDone
+		}()
+	}
+	wg.Wait()
+}
+
+func TestVsockResponseWriterBoundsBody(t *testing.T) {
+	w := &vsockResponseWriter{headers: make(http.Header)}
+	w.body = make([]byte, maxVsockResponseBytes-1)
+	if n, err := w.Write([]byte("xx")); n != 0 || !errors.Is(err, errVsockResponseTooLarge) {
+		t.Fatalf("oversize Write = (%d, %v), want (0, too-large)", n, err)
+	}
+}
 
 // TestMonitorEventsPanic verifies that a guest "panic" event closes the
 // panicked channel and that monitorEvents returns.

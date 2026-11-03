@@ -378,8 +378,15 @@ func testTsGoWithCommand(t *testing.T, d *daemonInstance) {
 
 	createFrameViaDaemon(t, d, "gocmdtest")
 
+	// Non-interactive commands must receive stdin EOF, rather than keeping a
+	// pipe open forever when the child attempts to read.
+	output, exitCode, err := sshExec(t, d, "root@gocmdtest", `ts go nil:nil:nil -c 'if read x; then echo UNEXPECTED_STDIN; else echo STDIN_EOF; fi'`)
+	if err != nil || exitCode != 0 || !strings.Contains(output, "STDIN_EOF") {
+		t.Fatalf("ts go -c stdin EOF probe: err=%v exit=%d output=%q", err, exitCode, output)
+	}
+
 	// Test: ts go nil:nil:nil -c 'echo hello' - simplest case, empty frame
-	output, exitCode, err := sshExec(t, d, "root@gocmdtest", `ts go nil:nil:nil -c 'echo hello'`)
+	output, exitCode, err = sshExec(t, d, "root@gocmdtest", `ts go nil:nil:nil -c 'echo hello'`)
 	if err != nil {
 		t.Fatalf("ts go nil:nil:nil -c 'echo hello' failed: %v", err)
 	}
@@ -771,32 +778,16 @@ func testForkUndoRollsBackToForkPoint(t *testing.T, d *daemonInstance) {
 	// moment to land after the source-side finalize.
 	time.Sleep(500 * time.Millisecond)
 
-	// The forked frame's history[0] must be the fork-point snap (v2), not the
-	// source's pre-fork snap (v1). Reproduce ts undo: build a frame from
-	// history[0] and inspect its /marker.
-	forkedLog, _, _, err := sshExecSplit(t, d, "root@forkpt", "ts log")
-	if err != nil {
-		t.Fatalf("ts log (forked): %v", err)
-	}
-	rootSnap, ok := newestLogRootSnap(forkedLog)
-	if !ok {
-		t.Fatalf("forked frame ts log has no entries: %q", forkedLog)
-	}
-	t.Logf("forked frame history[0] root snap = %s (ts log: %q)", rootSnap, strings.TrimSpace(forkedLog))
-
-	if _, exitCode, err := sshExec(t, d, "root@forkpt", "ts frame --ref=forkundo "+rootSnap+":nil:nil"); err != nil || exitCode != 0 {
-		t.Fatalf("ts frame from forked history[0]: err=%v exit=%d", err, exitCode)
-	}
-	out, exitCode, err := sshExec(t, d, "root@forkundo", "read line < /marker && echo $line")
+	// Exercise the actual undo command at the fork point rather than
+	// reproducing its frame-construction effect from ts log.
+	out, exitCode, err := sshExec(t, d, "root@forkpt", `ts undo -c 'read line < /marker && echo $line'`)
 	if err != nil || exitCode != 0 {
-		t.Fatalf("read marker in forkundo frame: err=%v exit=%d (out %q)", err, exitCode, out)
+		t.Fatalf("ts undo -c at fork point: err=%v exit=%d output=%q", err, exitCode, out)
 	}
-	if got := strings.TrimSpace(out); got != "v2" {
-		t.Errorf("ts undo in a fresh fork rolled back past the fork point: /marker=%q, want %q (the fork-point state). "+
-			"The fork-point snap is missing from the forked frame's history; history[0] is the source's pre-fork snap.",
-			got, "v2")
+	if got := strings.TrimSpace(out); !strings.Contains(got, "v2") {
+		t.Errorf("ts undo at fork point output = %q, want marker v2", got)
 	} else {
-		t.Logf("ts undo in fresh fork correctly rolled back to fork point: /marker=%q", got)
+		t.Logf("actual ts undo -c correctly rolled back to fork point: %q", got)
 	}
 }
 

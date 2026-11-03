@@ -24,9 +24,7 @@ import (
 // chown/ln for the fidelity probes.
 func installBusyboxApplets(t *testing.T, d *daemonInstance, ref string, applets ...string) {
 	t.Helper()
-	for _, a := range applets {
-		installBusyboxAppletInFrame(t, d, ref, a)
-	}
+	installBusyboxAppletsInFrame(t, d, ref, applets...)
 }
 
 // statField runs `busybox stat -c <format> <path>` over SSH and returns the

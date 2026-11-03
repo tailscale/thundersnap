@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -293,6 +294,35 @@ func TestChunkLargeData(t *testing.T) {
 	// Should have at least 4 chunks (3 BLOB_MAX + remainder, possibly more due to content-defined boundaries)
 	if chunkCount < 4 {
 		t.Errorf("expected at least 4 chunks, got %d", chunkCount)
+	}
+}
+
+func TestIndexerExcludesTopLevelTmpContent(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "tmp", "jobs"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "visible"), []byte("included"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "tmp", "jobs", "private.log"), []byte("temporary"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(t.TempDir(), "snapshot")
+	if err := Create(root, out, IndexerOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := ReadTSM(out + ".tsm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := manifest.LookupPath("visible"); !ok {
+		t.Fatal("ordinary root file missing from index")
+	}
+	for _, entry := range manifest.Entries {
+		if entry.Path == "tmp" || strings.HasPrefix(entry.Path, "tmp/") {
+			t.Errorf("temporary content unexpectedly indexed: %q", entry.Path)
+		}
 	}
 }
 

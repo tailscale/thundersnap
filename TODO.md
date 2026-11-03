@@ -6,17 +6,10 @@ deliberately deferred. Cross them off as they land.
 
 ## Crash recovery / ops
 
-- [ ] **Startup cleanup of orphaned `.tmp` snap artifacts.** If `thundersnapd`
-  crashes during background indexing, the captured btrfs subvolume
-  (`snaps/<jobid>-<kind>.tmp`) and its `.tmp.stamp` / `.tmp.tsm` / `.tmp.tsc`
-  sidecars are left on disk. `main.go` skips `.tmp` entries when listing snaps,
-  so they don't appear in `ts snaps` — but they occupy disk and are never
-  reclaimed except by hand. `snapqueue.go` has `cleanupTmp` for error paths and
-  `processJob` cleans un-indexed components on error, but there is no startup
-  recovery pass. Fix: in `initSnapQueue` (or `main` after `--data-dir` is
-  resolved) scan `snaps/` for `*.tmp` artifacts and remove them — `.tmp`
-  subvols are by definition incomplete/un-indexed, so they are always safe to
-  delete. (deepseek-v4-pro review, MEDIUM.)
+- [x] **Startup cleanup of orphaned `.tmp` snap artifacts.** Startup recovery
+  removes incomplete `.tmp` captures and their sidecars; per-job error cleanup
+  remains in place. Covered by snap-queue tests. (deepseek-v4-pro review,
+  MEDIUM.)
 
 ## Temporary-file lifecycle
 
@@ -29,7 +22,7 @@ deliberately deferred. Cross them off as they land.
 - [ ] **Consider mounting `/tmp` as tmpfs.** Evaluate memory limits, large MCP
       job output, concurrency, and whether temporary data should survive a
       container-init restart before changing the backing store.
-- [ ] **Exclude `/tmp` from the content-addressable snap index.** Even while
+- [x] **Exclude `/tmp` from the content-addressable snap index.** Even while
       btrfs snapshots still include `/tmp`, `ts snap` must not hash or publish
       it as indexed snapshot content, so temporary MCP logs and similar files
       are not replicated through the content-addressable store.
@@ -41,37 +34,15 @@ The first three compound: the password-expiry hang makes an agent
 `timeout`-kill the `ts go -c`, which then wedges the frame (the fourth
 item is the isolation concern that prompted the investigation).
 
-- [ ] **Fresh docker images can ship `user` with password expiry enforced,
-      hanging every non-interactive `ts go -c` on the frame.** `debian:latest`
-      (trixie) sets `user`'s shadow entry to "password must be changed"; `ts
-      go -c` runs `su - user -c`, whose PAM prints "You are required to change
-      your password immediately" and blocks reading a password — so
-      `ts go <ref> -c '...'` never returns. SSH-as-root
-      (`ssh root@<ref>@thundersnap`) is unaffected (no `su - user`).
-      `tsm.EnsureSudoers` (`tsm/stripuids.go:189`, called from
-      `cmd/thundersnapd/rootfs.go:282`) already writes a NOPASSWD sudoers
-      drop-in for `user` at frame creation; add a sibling that also makes
-      `user` non-interactively loginable — clear shadow password ageing
-      (`chage -d today -m 0 -M 99999 -I -1 -E -1 user && passwd -d user`) — at
-      least when `/etc/shadow` shows expiry. Mind the existing skip:
-      `EnsureSudoers` returns nil when `/etc/sudoers.d` doesn't exist (no sudo
-      installed, e.g. alpine), so the hygiene pass must either run after sudo
-      is installed or be done over SSH in the runbook. (README.nix.md #18.)
+- [x] **Fresh docker images can ship `user` with password expiry enforced,
+      hanging every non-interactive `ts go -c` on the frame.** Frame rootfs
+      preparation clears the expired-account aging state so non-interactive
+      `su` does not block on a password-change prompt. (README.nix.md #18.)
 
-- [ ] **`ts go -c` never sends a stdin EOF, so a stdin-reading child blocks
-      forever.** `runVsockSession` (`cmd/ts/main.go`) skips stdin forwarding
-      for `-c` ("Skip stdin forwarding when running a command") but never
-      sends the empty `FrameStdin` that `servePipe` (`vshdsession/vshdsession.go`)
-      treats as the EOF marker. So the child's stdin pipe stays open and
-      unwritten for the whole session. A child that reads stdin — e.g.
-      `su - user`'s PAM password prompt from the item above — blocks on that
-      read indefinitely instead of getting EOF and erroring out. This is the
-      *mechanism* of the password-expiry hang (and would hang any `ts go -c
-      'cat'`-style command too). Fix: for `-c`, send an empty `FrameStdin`
-      (EOF) right after the session starts, mirroring `ssh -T cmd` which
-      closes stdin when there's no input to forward. (The non-`-c` path
-      already gets EOF via `os.Stdin.Read` in its stdin-forward goroutine;
-      `-c` never enters that goroutine.)
+- [x] **`ts go -c` never sends a stdin EOF, so a stdin-reading child blocks
+      forever.** Non-interactive command sessions now send the empty
+      `FrameStdin` EOF marker immediately; e2e coverage verifies a stdin reader
+      exits and the frame remains reusable.
 
 - [ ] **Killing a `ts go -c` mid-session wedges the frame (stale session
       count, no reap, no recovery CLI).** If a `ts go <ref> -c '...'`
@@ -134,20 +105,16 @@ item is the isolation concern that prompted the investigation).
       test; the `not_e2e/mesh_test.go`/`streaming_test.go` fakes that
       replaced it were themselves deleted (they reimplemented the protocol
       and tested the test's own copy — false green).
-- [ ] **`/home` and `/work` ownership not asserted by any real-e2e test.**
-      `e2e/fidelity_test.go` now asserts a chown'd file's uid/gid survive a
-      snap+fork, but does not assert the daemon-created `/home` and `/work`
-      subvolumes are owned by `tsm.ThundersnapUID` (7575). Add a `stat -c
-      %u:%g /home` and `/work` check after `ts frame`. (Both reviews, MEDIUM.)
+- [x] **`/home` and `/work` ownership not asserted by any real-e2e test.**
+      Real-e2e frame setup now checks that both directories are owned by
+      `tsm.ThundersnapUID` (7575). (Both reviews, MEDIUM.)
 - [x] **Session PTY visibility in container not asserted.** Covered by
       `e2e/container_test.go` `TestContainerConcurrentDistinctPTS`, which opens
       two concurrent PTY SSH sessions, runs `tty` in each, and asserts they get
       distinct `/dev/pts<N>` devices. (deepseek-v4-pro review, MEDIUM.)
-- [ ] **`TestForkUndoRollsBackToForkPoint` reproduces `ts undo`'s effect by
-      parsing `ts log` instead of driving `ts undo -c`.** `TestTsUndo` shows the
-      `-c` infrastructure works; this test could run
-      `ts undo -c 'read line < /marker && echo $line'` on the forked frame and
-      assert the marker is `v2` — a stronger test of the actual fork-point fix.
+- [x] **`TestForkUndoRollsBackToForkPoint` reproduced `ts undo`'s effect by
+      parsing `ts log`.** The e2e now invokes `ts undo -c` on the forked frame
+      and checks that the marker returns to its fork-point value.
       (deepseek-v4-pro review, LOW.)
 - [ ] **Nested-cgroup and nested-namespace probes were dropped, not ported.**
       `not_e2e/nested_test.go` had `TestCgroupMultiLevelSubtreeControl` (a
@@ -169,12 +136,9 @@ item is the isolation concern that prompted the investigation).
       nonexistent snap returns "No peers" and non-zero exit). The deleted
       `not_e2e` fakes reimplemented the protocol and never exercised the real
       handler; this test replaces them against the production handler.
-- [ ] **`list-snaps` robustness against a partially-corrupt `snaps/` dir is
-      untested.** The deleted `TestCorruptedSnapshotMetadata` planted a
-      non-subvol entry among the snapshots and verified `ts snaps` skipped it
-      and continued. No replacement asserts this; a stray file in `snaps/`
-      could make listing error out. Add an e2e/package test that drops a plain
-      file in the snaps dir and checks `ts snaps` still lists the real snaps.
+- [x] **`list-snaps` robustness against a partially-corrupt `snaps/` dir was
+      untested.** E2e coverage now plants a non-subvolume entry and verifies
+      `ts snaps` skips it while continuing to list valid snapshots.
       (deepseek-v4-pro review, MEDIUM.)
 - [ ] **Setuid binaries are only checked for the *bit*, not that they execute.**
       `e2e/fidelity_test.go` asserts `test -u` (the setuid bit is set) after a
@@ -206,15 +170,12 @@ to port onto the daemon-driven `vm/` SSH harness:
 
 ## SFTP / scp
 
-- [ ] **`sftpfs` Setstat ignores mtime/atime.** `Filecmd`'s `Setstat` handles
-      only `Size` and `Permissions`, so SFTP `Chtimes` (and `scp -p`, which
-      preserves mtimes) is a silent no-op. Honor `AttrFlags().Acmodtime` with
-      `os.Chtimes`. Small, correct, standard-SFTP behavior. (Surfaced while
-      writing `TestCrossInstanceSnapDeterminism`, which pins mtimes via busybox
-      `touch` as a workaround.)
-- [ ] **`parseSnapProgress` hardcodes 3 components** (root/home/work) and may
-      mis-handle `nil:nil:nil` frames whose `ts snap` progress only has a root
-      component. Make it handle 1–3 components. (deepseek-v4-pro review, NIT.)
+- [x] **`sftpfs` Setstat ignored mtime/atime.** `Setstat` now honors
+      `AttrFlags().Acmodtime` via `os.Chtimes`, preserving standard SFTP
+      timestamp-setting behavior.
+- [x] **`parseSnapProgress` hardcoded 3 components** (root/home/work).
+      Progress parsing now accepts one, two, or three components, including
+      `nil:nil:nil` root-only snapshots. (deepseek-v4-pro review, NIT.)
 
 ## Internal subcommands / CLI hardening
 
