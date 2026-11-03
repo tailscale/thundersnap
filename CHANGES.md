@@ -1,4 +1,30 @@
 
+## v0.04 (SNAPcrackle)
+
+* Tailnet TCP ports >= 1024 are auto-forwarded to frames. Now the host
+  machine doesn't need to be on the tailnet at all. Either way, services run
+  from inside thundersnap can be reached on the thundersnap tailnet IP.
+  We're not forwarding 80 and 443 yet, to reserve space for some variant of
+  `tailscale serve` style multiplexing.
+
+* More edge cases, some self-DoS prevention hardening, better e2e tests,
+  more fixes to VM mode (still not ready for real life use), improved
+  fork/undo reliability.
+
+* Session teardown is now classic Unix: a proper SIGHUP to session leaders,
+  nohup lets you survive session termination, and fixed some
+  racy/unpredictable frame shutdown paths.
+
+* /tmp is excluded from content-addressable snap indexing. It should never
+  have been included and caused needless snap variations.
+
+* sftpfs honors setstat access and modification times, so now sftp clients
+  can 'touch' files to update timestamps.
+
+* `ts go` closes stdin for non-interactive commands, so commands that read
+  stdin no longer hang waiting for input that will never arrive.
+
+
 ## v0.03 (THUNDERstruck)
 
 * thunderboot with infiniblock: support for running as the root process
