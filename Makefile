@@ -71,24 +71,26 @@ test:
 # Compiles the test binary and dependencies as the current user (untimed), then
 # runs with sudo. TMPDIR must be on btrfs (not /tmp which is typically tmpfs).
 #
-# Timeouts are extremely generous relative to reality: the tests boot real KVM
-# VMs in ~0.1s and each test finishes in a few seconds, so the 2m go-test
-# -test.timeout and the 120s Makefile-level hard cap both leave enormous
-# headroom — hitting either almost always means a real hang/bug, not a slow
-# test. E2E_ARGS can be used to pass extra args (e.g., E2E_ARGS="-run TestFoo").
+# Timeouts are generous relative to reality: the pre-VM tiers take ~110s
+# here (TestContainer alone ~80s) and the VM tier ~20s, so the 4m go-test
+# -test.timeout and the 5m Makefile-level hard cap leave real headroom —
+# hitting either almost always means a real hang/bug, not a slow test.
+# Both can be overridden (E2E_TEST_TIMEOUT, E2E_WALL_TIMEOUT). E2E_ARGS can
+# be used to pass extra args (e.g., E2E_ARGS="-run TestFoo").
 #
 # test-cleanup.sh reclaims leftover btrfs subvols and sets .tmp-e2e to 0700
 # root before the run (clean slate) and after a SUCCESSFUL run (reclaim
 # orphans). On failure the cleanup is skipped so orphans remain for debugging.
 E2E_TMPDIR ?= $(CURDIR)/.tmp-e2e
-E2E_TEST_TIMEOUT ?= 2m
+E2E_TEST_TIMEOUT ?= 4m
+E2E_WALL_TIMEOUT ?= 5m
 E2E_ARGS ?=
 NOT_E2E_TEST_TIMEOUT ?= 2m
 e2e: ts vshd thundersnapd
 	@mkdir -p $(E2E_TMPDIR)
 	@./test-cleanup.sh $(E2E_TMPDIR)
 	CGO_ENABLED=0 go test -tags e2e -c -o $(BIN)/e2e.test ./e2e
-	sudo -E timeout 120s env \
+	sudo -E timeout $(E2E_WALL_TIMEOUT) env \
 		TMPDIR="$(E2E_TMPDIR)" \
 		TS_BINARY="$(CURDIR)/$(BIN)/ts" \
 		VSHD_BINARY="$(CURDIR)/$(BIN)/vshd" \
